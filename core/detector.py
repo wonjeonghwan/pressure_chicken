@@ -127,10 +127,14 @@ class BurnerDetector:
 
         out: list[list[Detection]] = [[] for _ in frames]
         for i, r in zip(valid_idx, results):
-            for j, box in enumerate(r.boxes):
-                cls_id = int(box.cls[0])
-                conf   = float(box.conf[0])
-                x1, y1, x2, y2 = map(int, box.xyxy[0])
+            # 박스 속성을 결과 단위로 한 번에 CPU로 가져옴 (박스마다 GPU→CPU 동기화하던 비용 제거, 값은 동일)
+            cls_list  = r.boxes.cls.tolist()
+            conf_list = r.boxes.conf.tolist()
+            xyxy_list = r.boxes.xyxy.tolist()
+            for j in range(len(cls_list)):
+                cls_id = int(cls_list[j])
+                conf   = float(conf_list[j])
+                x1, y1, x2, y2 = map(int, xyxy_list[j])
 
                 # 키포인트 추출 (YOLO-pose 모델일 때만 존재)
                 kps = None

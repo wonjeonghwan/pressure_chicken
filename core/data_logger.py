@@ -14,6 +14,7 @@ logs/YYYYMMDD.jsonl — 하루 단위 파일, 같은 날 앱 재시작 시 appen
 
 import json
 import os
+import threading
 import time
 from datetime import datetime, timedelta
 
@@ -28,8 +29,13 @@ class DataLogger:
         self._session_id  = now.strftime("%Y%m%d_%H%M%S")
         self._path        = os.path.join(log_dir, f"{now.strftime('%Y%m%d')}.jsonl")
         self._file        = open(self._path, "a", encoding="utf-8", buffering=1)
+        self._lock = threading.Lock()
+        self._peak_loop_ms = 0.0
+        self._peak_render_ms = 0.0
+        self._peak_inference_ms = 0.0
         self._prev_states: dict[int, str] = {}
         self._last_snapshot = 0.0
+        self._cycles_since_snapshot = 0
         self._start_time    = time.time()
 
         self._write({
@@ -38,6 +44,15 @@ class DataLogger:
             "session_id": self._session_id,
         })
         print(f"[logger] 로그 파일: {self._path}  (세션: {self._session_id})")
+
+    def event(self, name, **fields):
+        self._write(dict(fields, ts=time.time(), event=name, session_id=self._session_id))
+
+    def record_ui(self, loop_ms, render_ms):
+        self._peak_loop_ms = max(self._peak_loop_ms, loop_ms)
+        self._peak_render_ms = max(self._peak_render_ms, render_ms)
+        if loop_ms >= 500:
+            self.event("ui_delay", loop_ms=round(loop_ms, 1), render_ms=round(render_ms, 1))
 
     def log_manual_action(self, burner_id: int, action: str, from_state: str) -> None:
         """수동 조작(R키/S키/버튼) 기록."""
@@ -67,7 +82,9 @@ class DataLogger:
 
     def update(self, registry, sources: dict | None = None, processor=None) -> None:
         now = time.time()
+        self._peak_inference_ms = max(self._peak_inference_ms, getattr(processor, "inference_ms", 0.0))
         burners = registry.all()
+        self._cycles_since_snapshot += 1  # update()는 감지 1회당 1번 호출됨
 
         # 상태 전환 감지 → 즉시 기록
         for bsm in burners:
@@ -90,6 +107,9 @@ class DataLogger:
         # 매초 스냅샷
         if now - self._last_snapshot < 1.0:
             return
+        # 실측 감지 주기 — 판정 시간(프레임 수 × 주기) 검증 및 부하 추적용
+        detect_fps = round(self._cycles_since_snapshot / (now - self._last_snapshot), 2) if self._last_snapshot else None
+        self._cycles_since_snapshot = 0
         self._last_snapshot = now
 
         cam_status = []
@@ -100,17 +120,29 @@ class DataLogger:
                 latest_ts = getattr(vs, "_latest_ts", 0.0)
                 if latest_ts > 0:
                     stale_sec = round(mono_now - latest_ts, 2)
-                cam_status.append({
+                entry = {
                     "id":         src_id,
                     "ok":         not vs.failed,
                     "stale_sec":  stale_sec,
                     "fail_count": vs._fail_count,
-                })
+                    # False면 이 카메라 화구들의 감지 결과는 상태머신에 반영되지 않음 (끊김/재연결 직후 유예)
+                    "stable":     getattr(vs, "signal_stable", True),
+                }
+                stab = processor.stabilizer(src_id) if processor else None
+                if stab is not None:
+                    # 흔들림 보정 적용량 — 재연결 직후 보정이 크게 튀어 body가 ROI를 벗어나는지 진단용
+                    entry["stab_dx"] = round(stab.last_smooth_dx, 1)
+                    entry["stab_dy"] = round(stab.last_smooth_dy, 1)
+                cam_status.append(entry)
 
         self._write({
             "ts":         now,
             "event":      "snapshot",
             "session_id": self._session_id,
+            "detect_fps": detect_fps,
+            "max_inference_ms": round(self._peak_inference_ms, 1),
+            "max_ui_loop_ms": round(self._peak_loop_ms, 1),
+            "max_render_ms": round(self._peak_render_ms, 1),
             "cameras":    cam_status,
             "burners": [
                 {
@@ -122,6 +154,8 @@ class DataLogger:
                     "rms_smoothed":    round(bsm.current_angle, 4) if bsm.current_angle is not None else None,
                     "vibration_score": round(bsm.vibration_score, 4),
                     "weight_detected": bsm.weight_detected,
+                    # 밥솥 몸체 매칭 여부 — 완료 계열 상태의 pot 이탈(EMPTY) 판정 근거
+                    "body_detected":   (bsm.burner_id in processor.last_matched_boxes) if processor else None,
                     "mask_px":         bsm.mask_px,
                     "vent_count":      bsm.vent_count,
                     "weight_class_count": bsm.weight_class_count,
@@ -136,8 +170,13 @@ class DataLogger:
             ],
         })
 
+        self._peak_loop_ms = self._peak_render_ms = self._peak_inference_ms = 0.0
+
     def _write(self, obj: dict) -> None:
-        self._file.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        with self._lock:
+            if self._file.closed:
+                return
+            self._file.write(json.dumps(obj, ensure_ascii=False) + "\n")
 
     def _cleanup_old_logs(self, keep_days: int) -> None:
         cutoff = datetime.now() - timedelta(days=keep_days)
@@ -166,5 +205,6 @@ class DataLogger:
             "session_id":   self._session_id,
             "duration_sec": duration,
         })
-        self._file.close()
+        with self._lock:
+            self._file.close()
         print(f"[logger] 저장 완료: {self._path}  (실행 {duration:.0f}초)")

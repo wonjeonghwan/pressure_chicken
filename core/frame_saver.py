@@ -51,7 +51,7 @@ class FrameSaver:
         """즉시 모든 카메라 프레임 저장. 저장된 파일 경로 목록 반환."""
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         saved = []
-        for src_id, vs in self._sources.items():
+        for src_id, vs in self._sources.copy().items():
             ret, frame = vs.get_latest()
             if not ret or frame is None:
                 continue

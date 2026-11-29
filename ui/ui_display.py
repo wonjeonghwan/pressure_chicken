@@ -6,13 +6,16 @@ pygame 타이머 UI — 통합 대시보드
 
 from __future__ import annotations
 
+from functools import lru_cache
 import time
-import json
 import os
 import cv2
 import numpy as np
 import pygame
 
+from ui.dashboard_audio import DashboardAudio, VOLUME_GROUPS
+from sources.camera_utils import save_config
+from core.roi import reference_size, same_aspect, scale_roi
 from core.state_machine import BurnerRegistry, BurnerState, _STEAMING
 
 # ── 브랜드 및 테마 색상 ───────────────────────────────────────────
@@ -37,6 +40,32 @@ _RESET_HOLD_S  = 1.0
 _CELL_GAP      = 4               # 그리드 셀 간 여백
 _HALF_CELL_ASPECT = 0.7           # half_cell_h = half_cell_w * 이 값
 _DEFAULT_CAM_SIZE = [8, 7]        # 카메라 박스 기본 크기 (half-cell rows, cols)
+
+_BURNER_COLORS = {
+    BurnerState.EMPTY: (42, 42, 48),
+    BurnerState.POT_IDLE: (225, 165, 10),
+    BurnerState.POT_STEAMING_FIRST: (40, 167, 69),
+    BurnerState.DONE_FIRST: (253, 126, 20),
+    BurnerState.WAIT_SECOND: (52, 144, 222),
+    BurnerState.POT_STEAMING_SECOND: (25, 110, 25),
+    BurnerState.DONE_SECOND: (220, 53, 69),
+}
+
+
+def _number_badge(font, bid, color, checked, compact):
+    white = (255, 255, 255)
+    digits = font.render(str(bid), True, white if checked else color)
+    ink = digits.get_bounding_rect()
+    pad_x, pad_y = (4, 2) if compact else (7, 3)
+    badge = pygame.Surface((ink.w + 2 * pad_x, ink.h + 2 * pad_y), pygame.SRCALPHA)
+    bounds = badge.get_rect()
+    if checked or compact:
+        pygame.draw.rect(badge, _C_PANEL if checked else _C_BRAND, bounds, border_radius=6)
+    if checked:
+        pygame.draw.rect(badge, white, bounds, width=1 if compact else 2, border_radius=6)
+    badge.blit(digits, (pad_x, pad_y), ink)
+    return badge
+
 
 class UIDisplay:
     """단일 통합 Pygame 대시보드"""
@@ -64,10 +93,15 @@ class UIDisplay:
         self._fonts:  dict | None = None
 
         self._selected_id: int | None = None
+        self._checked_burner_ids: set[int] = set()
         self._selected_camera_id: int | None = None  # 선택된 카메라 source_id
         self._reset_hold:  dict[int, float] = {}
 
         self._card_rects:  dict[int, pygame.Rect] = {}
+        self._prepare_rects = {}
+        self._cam_switch_rect = None
+        self.new_burner_ids = set()
+        self._original_calib_burners = []
         self._reset_rects: dict[int, pygame.Rect] = {}
         self._start_rects: dict[int, pygame.Rect] = {}
 
@@ -84,6 +118,8 @@ class UIDisplay:
         # 영상 오버레이 상태 — 다카메라 그리드용
         # source_id → {"rect": pygame.Rect, "scale": float, "frame_size": (w, h)}
         self._cam_cells: dict[int, dict] = {}
+        # source_id → (원본 frame 객체, (w,h), 축소 이미지) — 같은 프레임 반복 렌더 시 resize 생략
+        self._cam_resize_cache: dict[int, tuple] = {}
         # 단일 카메라 호환용 (마지막으로 렌더링된 셀)
         self._cam_rect = pygame.Rect(0, 0, 0, 0)
         self._cam_scale = 1.0
@@ -136,19 +172,21 @@ class UIDisplay:
         self._toast_until: float = 0.0
 
         # 신규 추가 상태 변수 (소리 및 트래킹)
-        self.mute = False
-        self._sound_rect: pygame.Rect | None = None
-        self._sound_warn_30s = None
-        self._sound_complete = None
-        self._sound_cam_lost = None
-        self._sound_numbers: dict[int, object] = {}     # 화구 번호(1~30) 안내음
-        self._announce_channel = None                    # 번호+상태 안내음 전용 예약 채널
-        self._announce_queue: list = []                  # 순차 재생 대기열 (Sound 객체)
-        self._open_status: str | None = None              # 상태어를 아직 안 붙인 진행 중 배치("warn30"/"done")
+        self.audio = DashboardAudio(config_data.get("audio_volumes"))
+        self._sound_rect = self._volume_button = None
+        self._volume_open = False
+        self._volume_drag = None
+        self._volume_panel = pygame.Rect(0, 0, 390, 190)
+        self._volume_close = pygame.Rect(0, 0, 48, 26)
+        self._volume_tracks = {}
+        self._volume_samples = {}
+        self._saved_volumes = self.audio.volumes.copy()
         self._prev_remaining: dict[int, float] = {}
         self._prev_states: dict[int, BurnerState] = {}
-        self._cam_offline_since: dict[int, float] = {}
-        self._cam_lost_played: dict[int, bool] = {}
+        self._camera_keys = {}
+        self._cam_offline_since = {}
+        self._cam_alerted = set()
+        self._cam_recovery_since = {}
         self._sorted_burners_cache = []
 
         # 카메라 박스 표시 토글 (V) — 끄면 카메라 없이 화구 카드만
@@ -168,42 +206,25 @@ class UIDisplay:
         pygame.display.set_caption("길가옆에 압력밥솥 타이머 시스템")
         self._clock = pygame.time.Clock()
         self._fonts = _load_fonts()
+        self._number_badge = lru_cache(maxsize=256)(_number_badge)
+        self._button_label = lru_cache(maxsize=32)(self._fonts["btn"].render)
         self._font_path = _resolve_font_path()
         self._font_cache: dict[int, pygame.font.Font] = {}
 
-        # Pygame 오디오 믹서 초기화 (사운드 에셋 로드)
-        try:
-            pygame.mixer.init()
-            # 채널 0번을 예약 → 번호+상태 안내음 전용. 자동할당(.play())이 가져가지 않도록 보호
-            pygame.mixer.set_reserved(1)
-            self._announce_channel = pygame.mixer.Channel(0)
-
-            sound_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets", "sounds")
-
-            def _load(name: str):
-                path = os.path.join(sound_dir, name)
-                if not os.path.exists(path):
-                    path = os.path.join("assets", "sounds", name)
-                return pygame.mixer.Sound(path) if os.path.exists(path) else None
-
-            self._sound_warn_30s = _load("30초+전.mp3")
-            self._sound_complete = _load("완료.mp3")
-            self._sound_cam_lost = _load("cam_lost.wav")
-            self._sound_numbers  = {n: s for n in range(1, 31) if (s := _load(f"{n}번.mp3")) is not None}
-            print("[UI] pygame.mixer 사운드 로드 성공")
-        except Exception as e:
-            print(f"[UI] pygame.mixer 초기화 실패 (무음 작동): {e}")
+        self.audio.init()
 
         # Config에 화구가 없으면 자동 캘리브레이션 진입
         if not self.config_data.get("burners", []):
             self.start_calibration()
 
     def quit(self) -> None:
+        self._finish_volume_drag()
         pygame.quit()
 
     def start_calibration(self):
         self.calibration_mode = True
         self._calib_burners = [dict(b) for b in self.config_data.get("burners", [])]
+        self._original_calib_burners = list(self._calib_burners)
         self._calib_drag_start = None
         self._calib_drag_end = None
         self._calib_dragging = False
@@ -417,8 +438,8 @@ class UIDisplay:
             size = self._layout_camera_sizes.get(sc["id"])
             if size is not None:
                 sc["layout_size"] = [int(size[0]), int(size[1])]
-        with open(self.config_path, "w", encoding="utf-8") as f:
-            json.dump(self.config_data, f, ensure_ascii=False, indent=2)
+        if not save_config(self.config_path, self.config_data):
+            self._show_toast("설정을 저장할 수 없습니다")
         print("[UI] 배치 저장 완료")
         if getattr(self, "on_config_reloaded", None):
             self.on_config_reloaded(self.config_data)
@@ -471,16 +492,19 @@ class UIDisplay:
 
     def _persist_config_data(self) -> None:
         """현재 메모리상의 config_data를 그대로 디스크에 반영 (개발자 모드의 화구별 rms_threshold 설정 등 즉시 저장)."""
-        with open(self.config_path, "w", encoding="utf-8") as f:
-            json.dump(self.config_data, f, ensure_ascii=False, indent=2)
+        if not save_config(self.config_path, self.config_data):
+            self._show_toast("설정을 저장할 수 없습니다")
 
     def save_calibration(self):
-        self.calibration_mode = False
-        # 저장 직전 자동 그룹화 — source_id 오름차순, 같은 카메라 내 list 순서 유지, ID 1부터
+        self._cancel_lost_drag()
         self._renumber_calib()
+        if not save_config(self.config_path, dict(self.config_data, burners=self._calib_burners)):
+            self._show_toast("화구 설정 저장 실패 · 편집 내용을 유지합니다")
+            return
+        self.calibration_mode = False
+        self.new_burner_ids = {b["id"] for b in self._calib_burners
+                               if not any(b is original for original in self._original_calib_burners)}
         self.config_data["burners"] = self._calib_burners
-        with open(self.config_path, "w", encoding="utf-8") as f:
-            json.dump(self.config_data, f, ensure_ascii=False, indent=2)
         print(f"[UI] 캘리브레이션 저장 완료 ({len(self._calib_burners)}개 화구)")
         
         # 콜백이 있다면 즉시 반영
@@ -492,9 +516,13 @@ class UIDisplay:
     # ── Pygame Event Handling ────────────────────────────────────────────────
     def handle_event(self, event: pygame.event.Event) -> bool:
         if event.type == pygame.QUIT:
+            self._finish_volume_drag()
             return True
+        if event.type == pygame.WINDOWFOCUSLOST and self._volume_open:
+            self._finish_volume_drag()
 
         if event.type == pygame.VIDEORESIZE:
+            self._finish_volume_drag()
             w, h = max(event.w, 900), max(event.h, 600)
             self._screen = pygame.display.set_mode((w, h), pygame.RESIZABLE)
             return False
@@ -518,13 +546,27 @@ class UIDisplay:
         
         # 공통 단축키
         if key == pygame.K_q:
+            self._finish_volume_drag()
             return True # 종료
+        if key == pygame.K_n:
+            self._toggle_mute()
+            return False
+        if self._volume_open:
+            if key == pygame.K_ESCAPE:
+                self._close_volume_panel()
+            return False
             
         if key == pygame.K_SPACE:
             self.video_paused = not self.video_paused
             return False
 
         if self.calibration_mode:
+            # 편집 도중 신호가 끊긴 소스도 키보드로 수정할 수 없게 한다.
+            edit_idx = -1 if key == pygame.K_z else self._calib_selected_idx
+            if key in (pygame.K_z, pygame.K_DELETE, pygame.K_BACKSPACE,
+                       pygame.K_LEFTBRACKET, pygame.K_RIGHTBRACKET) and self._calib_burners:
+                if edit_idx is not None and not self._can_edit(self._calib_burners[edit_idx]["source_id"]):
+                    return False
             # 캘리브레이션 전용 키
             if key == pygame.K_RETURN or key == pygame.K_KP_ENTER:
                 self.save_calibration()
@@ -563,9 +605,6 @@ class UIDisplay:
         elif key == pygame.K_c:
             if self.on_camera_switch:
                 self.on_camera_switch(self._selected_camera_id)
-        elif key == pygame.K_n:
-            self.mute = not self.mute
-            self._show_toast("음소거 ON" if self.mute else "음소거 OFF")
         elif key == pygame.K_ESCAPE:
             self._selected_id = None
             self._selected_camera_id = None
@@ -609,10 +648,26 @@ class UIDisplay:
         return False
 
     # ── Mouse Handling ───────────────────────────────────────────────────────
+    def _can_edit(self, sid):
+        cell = self._cam_cells.get(sid, {})
+        return cell.get("editable", False) and (
+            self._last_processor is None or self._last_processor.source_stable(sid))
+
+    def _cancel_lost_drag(self):
+        if self._calib_op is None or self._can_edit(self._calib_active_source):
+            return
+        if self._calib_op_origin is not None and self._calib_selected_idx is not None:
+            self._calib_burners[self._calib_selected_idx]["roi"] = self._calib_op_origin
+        self._calib_op = self._calib_active_source = self._calib_cross_target = None
+        self._calib_drag_start = self._calib_drag_end = None
+        self._calib_dragging = False
+
     def _to_video_pos(self, pos: tuple[int, int]) -> tuple[int, int, int] | None:
         """Pygame 좌표 → (source_id, vx, vy). 어느 카메라 셀에도 안 걸리면 None."""
         for src_id, cell in self._cam_cells.items():
             rect = cell["rect"]
+            if self.calibration_mode and not self._can_edit(src_id):
+                continue
             if rect.collidepoint(pos):
                 scale = cell["scale"]
                 vx = (pos[0] - rect.x) / scale
@@ -621,6 +676,17 @@ class UIDisplay:
         return None
 
     def _on_mouse_down(self, pos: tuple[int, int]) -> None:
+        if self._volume_open:
+            self._volume_click(pos)
+            return
+        if self._volume_button and self._volume_button.collidepoint(pos):
+            self._reset_hold.clear()
+            self._volume_open = True
+            self._layout_volume_panel()
+            return
+        if self._sound_rect and self._sound_rect.collidepoint(pos):
+            self._toggle_mute()
+            return
         if self.layout_mode:
             # 리사이즈 핸들 우선 확인 (카메라 박스 모서리)
             for src_id, rect in self._cam_resize_handles.items():
@@ -693,12 +759,12 @@ class UIDisplay:
                 self._calib_selected_idx = None
             return
 
-        # 소리 토글 버튼 클릭 (px 영역 정의 필요하나 렌더링 때 저장해 둔 Rect 사용)
-        if self._sound_rect and self._sound_rect.collidepoint(pos):
-            self.mute = not self.mute
-            self._show_toast("음소거 ON" if self.mute else "음소거 OFF")
+        if self._cam_switch_rect and self._cam_switch_rect.collidepoint(pos):
+            if self.on_camera_switch:
+                self.on_camera_switch(self._selected_camera_id)
             return
 
+        # 소리 토글 버튼 클릭 (px 영역 정의 필요하나 렌더링 때 저장해 둔 Rect 사용)
         # 배치 모드 버튼 클릭
         if getattr(self, "_layout_btn_rect", None) and self._layout_btn_rect.collidepoint(pos):
             self.start_layout_mode()
@@ -708,7 +774,8 @@ class UIDisplay:
         if self._cam_add_rect and self._cam_add_rect.collidepoint(pos):
             if self.on_camera_add:
                 ok = self.on_camera_add()
-                self._show_toast("카메라 추가됨" if ok else "추가 가능한 카메라 없음")
+                if ok is not None:
+                    self._show_toast("카메라 추가됨" if ok else "추가 가능한 카메라 없음")
             return
         if self._cam_remove_rect and self._cam_remove_rect.collidepoint(pos):
             if self._selected_camera_id is None:
@@ -723,45 +790,10 @@ class UIDisplay:
                     self._show_toast(f"Cam-{target_sid} 제거 실패")
             return
 
-        # 개발자 모드 - 화구 단독 rms_threshold 0.01 단위 조정
-        for bid, rect in self._rms_up_rects.items():
+        # 겹치는 카드에서는 마지막에 그린 카드만 클릭을 받는다.
+        for bid, rect in reversed(self._card_rects.items()):
             if rect.collidepoint(pos):
-                if self._last_processor is not None:
-                    self._last_processor.adjust_own_rms_threshold(bid, 0.01)
-                    self._persist_config_data()
-                return
-        for bid, rect in self._rms_down_rects.items():
-            if rect.collidepoint(pos):
-                if self._last_processor is not None:
-                    self._last_processor.adjust_own_rms_threshold(bid, -0.01)
-                    self._persist_config_data()
-                return
-
-        # 일반 모드 - 화구 리셋
-        for bid, rect in self._reset_rects.items():
-            if rect.collidepoint(pos):
-                bsm = self._registry.get(bid)
-                if bsm.state == BurnerState.DONE_SECOND:
-                    if self._logger:
-                        self._logger.log_manual_action(bid, "reset", bsm.state.name)
-                    bsm.manual_reset()
-                else:
-                    self._reset_hold[bid] = time.monotonic()
-                return
-
-        # 일반 모드 - 화구 수동 시작
-        for bid, rect in self._start_rects.items():
-            if rect.collidepoint(pos):
-                bsm = self._registry.get(bid)
-                if self._logger:
-                    self._logger.log_manual_action(bid, "start", bsm.state.name)
-                bsm.manual_start()
-                return
-
-        # 카드 선택
-        for bid, rect in self._card_rects.items():
-            if rect.collidepoint(pos):
-                self._selected_id = bid if self._selected_id != bid else None
+                self._on_burner_click(bid, pos)
                 return
 
         # 영상 영역 클릭 → 단일클릭=카메라 선택 토글 / 더블클릭=풀뷰 토글
@@ -780,10 +812,49 @@ class UIDisplay:
                 self._last_click_time = now
             return
 
+    def _on_burner_click(self, bid: int, pos: tuple[int, int]) -> None:
+        bsm = self._registry.get(bid)
+        if self._reset_rects[bid].collidepoint(pos):
+            if bsm.state == BurnerState.DONE_SECOND:
+                if self._logger:
+                    self._logger.log_manual_action(bid, "reset", bsm.state.name)
+                bsm.manual_reset()
+            else:
+                self._reset_hold[bid] = time.monotonic()
+            return
+        if self._start_rects[bid].collidepoint(pos):
+            if self._logger:
+                self._logger.log_manual_action(bid, "start", bsm.state.name)
+            bsm.manual_start()
+            return
+        prepare = self._prepare_rects.get(bid)
+        if prepare and prepare.collidepoint(pos):
+            if self._last_processor and self._last_processor.prepare_second(bid):
+                if self._logger:
+                    self._logger.log_manual_action(bid, "prepare_second", "POT_IDLE")
+            return
+        for controls, delta in ((self._rms_up_rects, 0.01), (self._rms_down_rects, -0.01)):
+            arrow = controls.get(bid)
+            if arrow and arrow.collidepoint(pos):
+                if self._last_processor is not None:
+                    self._last_processor.adjust_own_rms_threshold(bid, delta)
+                    self._persist_config_data()
+                return
+
+        if bid in self._checked_burner_ids:
+            self._checked_burner_ids.remove(bid)
+        else:
+            self._checked_burner_ids.add(bid)
+
     def _on_mouse_move(self, pos: tuple[int, int]) -> None:
+        if self._volume_open:
+            if self._volume_drag:
+                self._slide_volume(pos[0])
+            return
         if self.layout_mode and self._layout_drag_kind is not None:
             self._layout_drag_pos = pos
             return
+        self._cancel_lost_drag()
         if self.calibration_mode and self._calib_op is not None:
             v_pos = self._to_video_pos(pos)
 
@@ -794,7 +865,10 @@ class UIDisplay:
                     ox, oy, ow, oh = self._calib_op_origin
                     dx = vx - self._calib_op_start[0]
                     dy = vy - self._calib_op_start[1]
-                    self._calib_burners[self._calib_selected_idx]["roi"] = [ox + dx, oy + dy, ow, oh]
+                    fw, fh = self._cam_cells[v_pos[0]]["frame_size"]
+                    left = max(0, min(ox + dx, fw - ow))
+                    top = max(0, min(oy + dy, fh - oh))
+                    self._calib_burners[self._calib_selected_idx]["roi"] = [left, top, ow, oh]
                 else:
                     # 다른 카메라 위(혹은 영상 바깥)로 드래그 중 — 원래 위치는 그대로 두고
                     # 드롭 지점만 기록해 미리보기로 보여준다 (마우스 뗄 때 실제로 소속 변경)
@@ -809,6 +883,11 @@ class UIDisplay:
                     self._apply_calib_resize(vx, vy)
 
     def _on_mouse_up(self, pos: tuple[int, int]) -> None:
+        if self._volume_open:
+            if self._volume_drag:
+                self._slide_volume(pos[0])
+                self._finish_volume_drag()
+            return
         if self.layout_mode and self._layout_drag_kind is not None:
             if self._layout_drag_kind == 'resize':
                 sid = self._layout_drag_id
@@ -838,6 +917,7 @@ class UIDisplay:
             self._layout_drag_id = None
             return
 
+        self._cancel_lost_drag()
         if self.calibration_mode and self._calib_op is not None:
             if self._calib_op == 'new' and self._calib_dragging:
                 self._calib_dragging = False
@@ -861,10 +941,12 @@ class UIDisplay:
             elif self._calib_op == 'move' and self._calib_selected_idx is not None and self._calib_cross_target is not None:
                 new_src, vx, vy = self._calib_cross_target
                 b = self._calib_burners[self._calib_selected_idx]
-                if new_src != b.get("source_id"):
+                if new_src != b.get("source_id") and self._can_edit(new_src):
                     _, _, rw, rh = b["roi"]
                     cell = self._cam_cells.get(new_src)
-                    frame_w, frame_h = cell["frame_size"] if cell else (vx + rw, vy + rh)
+                    frame_w, frame_h = cell["frame_size"]
+                    _, _, rw, rh = scale_roi([0, 0, rw, rh],
+                                             self._cam_cells[b["source_id"]]["frame_size"], cell["frame_size"])
                     new_x = max(0, min(max(0, frame_w - rw), vx - rw // 2))
                     new_y = max(0, min(max(0, frame_h - rh), vy - rh // 2))
                     b["source_id"] = new_src
@@ -886,8 +968,17 @@ class UIDisplay:
         if self._screen is None:
             return
 
+        render_start = time.monotonic()
         self._last_processor = processor
-        self._flush_announcements()
+        self._card_rects.clear()
+        self._start_rects.clear()
+        self._reset_rects.clear()
+        self._rms_up_rects.clear()
+        self._rms_down_rects.clear()
+        self._prepare_rects.clear()
+        for burner in self._registry.all():
+            self._observe_burner_audio(burner)
+        self.audio.flush()
 
         # 길게 누르기 버튼 처리
         now = time.monotonic()
@@ -899,6 +990,7 @@ class UIDisplay:
                 bsm.manual_reset()
                 del self._reset_hold[bid]
 
+        self._update_camera_alerts(frames or {}, now, processor)
         sw, sh = self._screen.get_size()
         self._screen.fill(_C_BG)
 
@@ -915,6 +1007,7 @@ class UIDisplay:
 
         if self.calibration_mode:
             self._draw_canvas_cameras(frames or {}, processor, sw, canvas_y0, canvas_h, force_all=True)
+            self._cancel_lost_drag()
             self._draw_calibration_overlay(sw, canvas_h, canvas_y0)
         elif self.layout_mode:
             self._draw_layout_editor(frames or {}, processor, sw, canvas_y0, canvas_h)
@@ -922,6 +1015,9 @@ class UIDisplay:
             self._draw_canvas_cameras(frames or {}, processor, sw, canvas_y0, canvas_h, force_all=False)
             if self._focus_camera_id is None:
                 self._draw_canvas_burners()
+
+        if self._volume_open:
+            self._draw_volume_panel()
 
         # Toast (있으면)
         if self._toast_msg and time.monotonic() < self._toast_until:
@@ -933,8 +1029,46 @@ class UIDisplay:
             self._screen.blit(toast, toast.get_rect(center=box.center))
 
         pygame.display.flip()
+        self.last_render_ms = (time.monotonic() - render_start) * 1000
         if self._clock:
             self._clock.tick(30) # 30fps UI Redraw
+
+    def _camera_is_lost(self, sid, now):
+        since = self._cam_offline_since.get(self._camera_keys.get(sid))
+        return since is not None and now - since >= 3
+
+    def _update_camera_alerts(self, frames, now, processor):
+        # 같은 장치를 공유하는 위젯은 경고 이력도 공유한다.
+        self._camera_keys.clear()
+        representatives = {}
+        for sc in self.config_data.get("sources", []):
+            sid = sc["id"]
+            key = sc.get("device_key") or sid
+            self._camera_keys[sid] = key
+            if key not in representatives or frames.get(sid) is not None:
+                representatives[key] = sid
+        self._cam_alerted.intersection_update(representatives)
+        for times in (self._cam_offline_since, self._cam_recovery_since):
+            for key in times.keys() - representatives.keys():
+                del times[key]
+        if self.video_paused:
+            self._cam_recovery_since.clear()
+            return
+        for key, sid in representatives.items():
+            if frames.get(sid) is None:
+                self._cam_recovery_since.pop(key, None)
+                self._cam_offline_since.setdefault(key, now)
+                if key not in self._cam_alerted and self._camera_is_lost(sid, now):
+                    self._cam_alerted.add(key)
+                    self.audio.camera_lost()
+            else:
+                self._cam_offline_since.pop(key, None)
+                if key in self._cam_alerted:
+                    if processor is not None and not processor.source_receiving(sid):
+                        self._cam_recovery_since.pop(key, None)
+                    elif now - self._cam_recovery_since.setdefault(key, now) >= 10:
+                        self._cam_alerted.remove(key)
+                        del self._cam_recovery_since[key]
 
     def _draw_canvas_cameras(
         self, frames: dict, processor, sw: int, canvas_y0: int, canvas_h: int, *, force_all: bool,
@@ -949,17 +1083,6 @@ class UIDisplay:
         if not all_sources:
             self._cam_cells.clear()
             return
-
-        now = time.monotonic()
-        for sc in all_sources:
-            sid = sc["id"]
-            frame = frames.get(sid)
-            if frame is None:
-                if sid not in self._cam_offline_since:
-                    self._cam_offline_since[sid] = now
-            else:
-                self._cam_offline_since.pop(sid, None)
-                self._cam_lost_played.pop(sid, None)
 
         if self._video_hidden and not force_all:
             self._cam_cells.clear()
@@ -980,6 +1103,8 @@ class UIDisplay:
                 cell_bg = pygame.Rect(ox, oy, cw, ch)
                 pygame.draw.rect(self._screen, _C_PANEL, cell_bg, border_radius=4)
                 self._draw_camera_cell(sc, frames.get(sc["id"]), processor, ox, oy, cw, ch)
+                if self._camera_is_lost(sc["id"], time.monotonic()) and int(time.time() * 3) % 2 == 0:
+                    pygame.draw.rect(self._screen, _C_FAILED, cell_bg, width=4, border_radius=4)
                 hint = self._fonts["small"].render("더블클릭으로 그리드 복귀", True, _C_BRAND)
                 self._screen.blit(hint, (ox + 8, oy + ch - 22))
                 return
@@ -1004,16 +1129,7 @@ class UIDisplay:
             # (frame이 None이면 _draw_camera_cell이 좌표 매핑을 등록하지 않고 반환함)
             self._cam_cells.setdefault(src_id, {"rect": cell_bg, "scale": 1.0, "frame_size": (cw, ch)})
 
-            is_lost = False
-            if src_id in self._cam_offline_since:
-                if now - self._cam_offline_since[src_id] >= 3.0:
-                    is_lost = True
-                    if not self.mute and self._sound_cam_lost:
-                        if not self._cam_lost_played.get(src_id, False):
-                            self._sound_cam_lost.play()
-                            self._cam_lost_played[src_id] = True
-
-            if is_lost:
+            if self._camera_is_lost(src_id, time.monotonic()):
                 if int(time.time() * 3) % 2 == 0:
                     pygame.draw.rect(self._screen, _C_FAILED, cell_bg, width=4, border_radius=4)
             elif self._selected_camera_id == src_id:
@@ -1021,12 +1137,6 @@ class UIDisplay:
 
     def _draw_canvas_burners(self) -> None:
         """화구 카드들을 반칸 그리드의 grid_pos 위치(2×2 반칸 고정 크기)에 그린다."""
-        self._card_rects.clear()
-        self._start_rects.clear()
-        self._reset_rects.clear()
-        self._rms_up_rects.clear()
-        self._rms_down_rects.clear()
-
         gx, gy = self._canvas_origin
         w = 2 * self._half_cell_w
         h = 2 * self._half_cell_h
@@ -1047,9 +1157,21 @@ class UIDisplay:
         pygame.draw.rect(self._screen, _C_CARD_BG, header_rect)
         pygame.draw.line(self._screen, _C_BRAND, (ox, oy + header_h - 1), (ox + cw, oy + header_h - 1), 1)
 
+        size = (frame.shape[1], frame.shape[0]) if frame is not None else None
+        reference = reference_size(sc, size) if size else None
+        compatible = size is not None and same_aspect(reference, size)
+        if compatible and self.calibration_mode and (processor is None or processor.source_stable(src_id)):
+            sc.setdefault("roi_reference_size", list(reference))
         if frame is None:
             status_color = _C_FAILED
             status_text = "● 프레임 없음"
+        elif not compatible:
+            status_color = _C_WARNING_BG
+            status_text = f"화면비 변경 · 감지 보류 {size[0]}×{size[1]}"
+        elif processor is not None and not processor.source_stable(src_id):
+            # 끊김/재연결 직후 유예 구간 — 이 카메라 화구들의 상태는 감지로 바뀌지 않고 유지됨
+            status_color = _C_NO_FRAME
+            status_text = "● 재연결 안정화 중 (상태 유지)"
         else:
             status_color = _C_CONNECTED
             status_text = "● 연결됨"
@@ -1076,7 +1198,15 @@ class UIDisplay:
         oh, ow = frame.shape[:2]
         scale = min(cw / ow, video_area_h / oh)
         nw, nh = max(1, int(ow * scale)), max(1, int(oh * scale))
-        vis = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_AREA)
+        # 화면은 30fps로 다시 그리지만 카메라 프레임은 감지 주기(초당 수 회)에만 바뀐다 —
+        # 같은 프레임 객체·같은 크기면 축소 결과를 재사용 (오버레이는 복사본 위에 매번 새로 그림)
+        cached = self._cam_resize_cache.get(src_id)
+        if cached is not None and cached[0] is frame and cached[1] == (nw, nh):
+            vis = cached[2].copy()
+        else:
+            base = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_AREA)
+            self._cam_resize_cache[src_id] = (frame, (nw, nh), base)
+            vis = base.copy()
 
         def _s(v: float) -> int:
             return int(round(v * scale))
@@ -1084,7 +1214,7 @@ class UIDisplay:
         line_w = max(1, _s(2))
         thin_w = max(1, _s(1))
 
-        if not self.calibration_mode:
+        if not self.calibration_mode and compatible:
             burners_of_src = [b for b in self.config_data.get("burners", []) if b.get("source_id") == src_id]
             for cfg in burners_of_src:
                 bid = cfg["id"]
@@ -1094,7 +1224,7 @@ class UIDisplay:
                     continue
 
                 if "roi" in cfg:
-                    x, y, w, h = cfg["roi"]
+                    x, y, w, h = scale_roi(cfg["roi"], reference, size)
                     cv2.rectangle(vis, (_s(x), _s(y)), (_s(x + w), _s(y + h)), (100, 100, 100), thin_w)
 
                 if processor:
@@ -1174,8 +1304,9 @@ class UIDisplay:
         # 셀 좌표 매핑 저장 (마우스 이벤트에서 사용)
         self._cam_cells[src_id] = {
             "rect": cell_rect,
-            "scale": scale,
-            "frame_size": (ow, oh),
+            "scale": scale * ow / reference[0],
+            "frame_size": reference,
+            "editable": compatible and (processor is None or processor.source_stable(src_id)),
         }
         # 단일 카메라 호환용
         self._cam_rect = cell_rect
@@ -1241,7 +1372,7 @@ class UIDisplay:
         for idx, b in enumerate(self._calib_burners):
             src_id = b.get("source_id", 0)
             cell = self._cam_cells.get(src_id)
-            if cell is None:
+            if not self._can_edit(src_id):
                 continue
             rx, ry, rw, rh = b["roi"]
             scale = cell["scale"]
@@ -1288,7 +1419,8 @@ class UIDisplay:
             sel = self._calib_burners[self._calib_selected_idx]
             cell = self._cam_cells.get(new_src)
             if cell and new_src != sel.get("source_id"):
-                _, _, rw, rh = sel["roi"]
+                _, _, rw, rh = scale_roi(sel["roi"], self._cam_cells[sel["source_id"]]["frame_size"],
+                                         cell["frame_size"])
                 scale = cell["scale"]
                 sx = int((vx - rw / 2) * scale) + cell["rect"].x
                 sy = int((vy - rh / 2) * scale) + cell["rect"].y
@@ -1314,6 +1446,83 @@ class UIDisplay:
         )
         self._screen.blit(title, (20, canvas_y0 + 8))
         self._screen.blit(desc, (20, canvas_y0 + 36))
+
+    def _toggle_mute(self):
+        self.audio.toggle_mute()
+        self._show_toast("전체 음소거" if self.audio.muted else "전체 음소거 해제")
+
+    def _layout_volume_panel(self):
+        panel = self._volume_panel
+        panel.topright = (min(self._screen.get_width() - 12, self._volume_button.right),
+                          self._volume_button.bottom + 5)
+        self._volume_close.topright = (panel.right - 14, panel.y + 10)
+        for i, group in enumerate(VOLUME_GROUPS):
+            y = panel.y + 58 + 45 * i
+            self._volume_tracks[group] = pygame.Rect(panel.x + 143, y - 10, 118, 22)
+            self._volume_samples[group] = pygame.Rect(panel.right - 78, y - 13, 64, 27)
+
+    def _draw_volume_panel(self):
+        self._layout_volume_panel()
+        panel = self._volume_panel
+        pygame.draw.rect(self._screen, _C_PANEL, panel, border_radius=8)
+        pygame.draw.rect(self._screen, (112, 112, 120), panel, 1, border_radius=8)
+        title = "음량 설정 · 전체 음소거 중" if self.audio.muted else "음량 설정"
+        self._screen.blit(self._fonts["label"].render(title, True, _C_BRAND), (panel.x + 14, panel.y + 10))
+        self._draw_btn(self._volume_close, "닫기", (66, 66, 72))
+        for group, (label, _) in VOLUME_GROUPS.items():
+            track = self._volume_tracks[group]
+            value = self.audio.volumes[group]
+            x = track.left + round((track.w - 1) * value / 100)
+            y = track.centery
+            self._screen.blit(self._button_label(label, True, _C_TEXT_LIGHT), (panel.x + 14, y - 10))
+            pygame.draw.line(self._screen, (100, 100, 105), (track.left, y), (track.right - 1, y), 4)
+            pygame.draw.line(self._screen, _C_BRAND, (track.left, y), (x, y), 4)
+            pygame.draw.circle(self._screen, _C_TEXT_LIGHT, (x, y), 6)
+            pct = self._fonts["small"].render(f"{value}%", True, _C_TEXT_LIGHT)
+            self._screen.blit(pct, pct.get_rect(midright=(panel.right - 87, y)))
+            self._draw_btn(self._volume_samples[group], "미리 듣기", (66, 66, 72))
+
+    def _volume_click(self, pos):
+        if self._sound_rect.collidepoint(pos):
+            self._toggle_mute()
+        elif self._volume_close.collidepoint(pos) or not self._volume_panel.collidepoint(pos):
+            self._close_volume_panel()
+        else:
+            for group, track in self._volume_tracks.items():
+                if track.inflate(12, 4).collidepoint(pos):
+                    self._volume_drag = group
+                    self._slide_volume(pos[0])
+                    return
+                if self._volume_samples[group].collidepoint(pos):
+                    message = self.audio.preview(group)
+                    if message:
+                        self._show_toast(message)
+                    return
+
+    def _slide_volume(self, x):
+        track = self._volume_tracks[self._volume_drag]
+        value = max(0, min(100, round(100 * (x - track.x) / (track.w - 1))))
+        if value != self.audio.volumes[self._volume_drag]:
+            self.audio.set_volume(self._volume_drag, value)
+
+    def _finish_volume_drag(self):
+        self._volume_drag = None
+        if self.audio.volumes == self._saved_volumes:
+            return
+        volumes = self.audio.volumes.copy()
+        if save_config(self.config_path, dict(self.config_data, audio_volumes=volumes)):
+            self.config_data["audio_volumes"] = volumes
+            self._saved_volumes = volumes
+        else:
+            for group, value in self._saved_volumes.items():
+                self.audio.set_volume(group, value)
+            self._show_toast("음량 저장 실패 · 이전 음량으로 복원했습니다")
+
+    def _close_volume_panel(self):
+        self._finish_volume_drag()
+        self._volume_open = False
+        if self.audio.sample is not None:
+            self.audio.sample.stop()
 
     def _draw_toolbar(self, sw: int) -> int:
         """상단 통합 툴바 (헤더 + 버튼 + 카메라 관리). 반환값 = 캔버스 시작 y."""
@@ -1342,29 +1551,32 @@ class UIDisplay:
         dev_btn    = self._fonts["small"].render(f"Dev(D): {'ON' if self.dev_mode else 'OFF'}", True, _C_BRAND if self.dev_mode else _C_TEXT_LIGHT)
         play_btn   = self._fonts["small"].render("일시정지(Space)" if not self.video_paused else "재생(Space)", True, _C_BRAND if self.video_paused else _C_TEXT_LIGHT)
         hide_btn   = self._fonts["small"].render(f"영상(V): {'숨김' if self._video_hidden else '표시'}", True, _C_BRAND if self._video_hidden else _C_TEXT_LIGHT)
-        sound_btn  = self._fonts["small"].render(f"소리(N): {'OFF' if self.mute else 'ON'}", True, _C_BRAND if not self.mute else _C_FAILED)
+        sound_btn  = self._fonts["small"].render(f"소리(N): {'OFF' if self.audio.muted else 'ON'}", True, _C_FAILED if self.audio.muted else _C_BRAND)
 
         xs = [20, 110, 200, 300, 420, 500, 620, 710]
         items = [conf_btn, layout_btn, mask_btn, cam_btn, dev_btn, play_btn, hide_btn, sound_btn]
         for surf, x in zip(items, xs):
             self._screen.blit(surf, (x, by))
 
+        self._cam_switch_rect = pygame.Rect(xs[3], oy + 6, cam_btn.get_width(), 28)
         self._layout_btn_rect = pygame.Rect(xs[1], oy + 6, 80, 28)
         self._sound_rect      = pygame.Rect(xs[7], oy + 6, 90, 28)
+        self._volume_button = pygame.Rect(self._sound_rect.right, oy + 6, 78, 28)
+        self._draw_btn(self._volume_button, "음량 설정", (66, 66, 72))
 
         # 카메라 대수 + +/- 버튼 (우측 정렬)
         n_cams = len(self.config_data.get("sources", []))
         sel_hint = f" (선택:Cam-{self._selected_camera_id})" if self._selected_camera_id is not None else ""
-        cam_label = self._fonts["small"].render(f"카메라 {n_cams}대{sel_hint}", True, _C_TEXT_LIGHT)
-
         btn_w, btn_h = 64, 26
         add_x = sw - 16 - btn_w
         rem_x = add_x - btn_w - 6
-        label_x = rem_x - cam_label.get_width() - 16
-        self._screen.blit(cam_label, (label_x, by))
-
-        self._cam_remove_rect = pygame.Rect(rem_x, oy + 7, btn_w, btn_h)
-        self._cam_add_rect    = pygame.Rect(add_x, oy + 7, btn_w, btn_h)
+        label = f"카메라 {n_cams}대{sel_hint}"
+        narrow = rem_x - 16 - self._fonts["small"].size(label)[0] < self._volume_button.right + 8
+        mid_y = header_h // 2 if narrow else oy + 20
+        cam_label = self._fonts["small"].render(label, True, _C_TEXT_DARK if narrow else _C_TEXT_LIGHT)
+        self._screen.blit(cam_label, cam_label.get_rect(midright=(rem_x - 16, mid_y)))
+        self._cam_remove_rect = pygame.Rect(rem_x, mid_y - btn_h // 2, btn_w, btn_h)
+        self._cam_add_rect    = pygame.Rect(add_x, mid_y - btn_h // 2, btn_w, btn_h)
         rem_active = self._selected_camera_id is not None
         rem_color = (180, 60, 60) if rem_active else (60, 60, 70)
         rem_text = f"−Cam{self._selected_camera_id}" if rem_active else "− 제거"
@@ -1448,9 +1660,6 @@ class UIDisplay:
             )
 
         # 화구 카드 (드래그 가능) — 좌측상단 기준으로 스냅된 실제 위치를 그린다
-        self._card_rects.clear()
-        self._start_rects.clear()
-        self._reset_rects.clear()
         w = 2 * self._half_cell_w
         h = 2 * self._half_cell_h
         for bsm in self._registry.all():
@@ -1495,65 +1704,29 @@ class UIDisplay:
             self._font_cache[size] = f
         return f
 
-    def _queue_announcement(self, status: str, bid: int) -> None:
-        """화구 안내 이벤트를 지연 없이 즉시 재생열에 적재.
-
-        진행 중인 배치(아직 상태어를 안 붙인 번호들)가 같은 상태(warn30/done)면
-        번호만 이어붙인다 — "1번 2번 3번 30초전"처럼 합쳐짐.
-        다른 상태가 끼어들면 진행 중인 배치를 즉시 상태어로 마무리하고 새 배치를 연다.
-        """
-        if self._open_status is not None and self._open_status != status:
-            self._seal_open_batch()
-        self._open_status = status
-        snd = self._sound_numbers.get(bid)
-        if snd:
-            self._announce_queue.append(snd)
-
-    def _seal_open_batch(self) -> None:
-        """열려 있는 배치에 상태어를 붙여 마무리."""
-        status = self._open_status
-        self._open_status = None
-        if status is None:
-            return
-        status_snd = self._sound_warn_30s if status == "warn30" else self._sound_complete
-        if status_snd:
-            self._announce_queue.append(status_snd)
-
-    def _flush_announcements(self) -> None:
-        """예약 채널이 비면 다음 항목 재생. 더 재생할 게 없는데 배치가 열려 있으면
-        (재생 시간 동안 같은 상태의 다른 화구가 끼어들지 않았다는 뜻) 그 자리에서 마무리."""
-        if self.mute:
-            self._announce_queue.clear()
-            self._open_status = None
-            return
-        if self._announce_channel is None:
-            return
-        if not self._announce_channel.get_busy():
-            if not self._announce_queue and self._open_status is not None:
-                self._seal_open_batch()
-            if self._announce_queue:
-                self._announce_channel.play(self._announce_queue.pop(0))
-
-    def _draw_burner_card(self, bsm, x, y, w, h):
+    def _observe_burner_audio(self, bsm):
         bid = bsm.burner_id
-        selected = (bid == self._selected_id)
-
         # 알림음 재생 제어 (작업 E)
         cur_rem = bsm.remaining_seconds
         prev_rem = self._prev_remaining.get(bid, cur_rem)
 
         # 1) 완료 30초 전 예고 (남은 시간이 30초 선을 막 통과했을 때)
-        from core.state_machine import BurnerState as BS
+        BS = BurnerState
         if bsm.is_counting and prev_rem > 30 >= cur_rem > 0:
-            self._queue_announcement("warn30", bid)
+            self.audio.announce("warn30", bid)
 
         # 2) 완료 순간 전이 (STEAMING -> DONE_FIRST 또는 DONE_SECOND)
         prev_st = self._prev_states.get(bid, bsm.state)
         if prev_st in (BS.POT_STEAMING_FIRST, BS.POT_STEAMING_SECOND) and bsm.state in (BS.DONE_FIRST, BS.DONE_SECOND):
-            self._queue_announcement("done", bid)
+            self.audio.announce("done", bid)
 
         self._prev_remaining[bid] = cur_rem
         self._prev_states[bid] = bsm.state
+
+    def _draw_burner_card(self, bsm, x, y, w, h):
+        bid = bsm.burner_id
+        selected = bid == self._selected_id
+        BS = BurnerState
 
         # --- 섀도우(그림자) 효과 렌더링 (세련된 입체감) ---
         shadow_rect = pygame.Rect(x + 2, y + 3, w - 2, h - 2)
@@ -1562,21 +1735,10 @@ class UIDisplay:
         card_rect = pygame.Rect(x, y, w - 2, h - 2)
         self._card_rects[bid] = card_rect
 
-        # 고급스럽게 조율된 세련된 다크 테마 색상 맵핑
-        CUSTOM_COLORS = {
-            BS.EMPTY:               (42,  42,  48),   # 차분한 다크 그레이
-            BS.POT_IDLE:            (225, 165,  10),   # 골드 머스터드
-            BS.POT_STEAMING_FIRST:  (40,  167,  69),   # 부트스트랩 그린
-            BS.DONE_FIRST:          (253, 126,  20),   # 세련된 오렌지
-            BS.WAIT_SECOND:         (52,  144, 222),   # 소프트 클래식 블루
-            BS.POT_STEAMING_SECOND: (25,  110,  25),   # 포레스트 다크 그린
-            BS.DONE_SECOND:         (220,  53,  69),   # 팝레드
-        }
-
         # 완료 화구 전역 동기화 점멸 적용
-        bg_color = CUSTOM_COLORS.get(bsm.state, (45, 45, 52))
-        if bsm.state == BS.DONE_SECOND:
-            bg_color = CUSTOM_COLORS[BS.DONE_SECOND] if int(time.time() * 2) % 2 == 0 else (80, 15, 20)
+        bg_color = _BURNER_COLORS[bsm.state]
+        if bsm.state == BS.DONE_SECOND and int(time.time() * 2) % 2:
+            bg_color = (80, 15, 20)
 
         pygame.draw.rect(self._screen, bg_color, card_rect, border_radius=8)
 
@@ -1587,6 +1749,12 @@ class UIDisplay:
 
         tc = self._card_text_color(bg_color)
 
+        prepare = bsm.state == BS.POT_IDLE and not self.layout_mode
+        if prepare:
+            rect = pygame.Rect(card_rect.right - 37, y + 4, 33, 18)
+            self._prepare_rects[bid] = rect
+            self._draw_btn(rect, "재벌", (45, 100, 160))
+
         # --- 2. 개발자 모드: 화구 단독 rms_threshold가 표준(global)과 다를 때만 자동 점등되는 표시등.
         # (과거 카메라 번호 배지가 있던 우상단 자리 — 배지는 불필요해 제거하고 표시등을 그 자리로 옮김.
         #  클릭으로 켜고 끄던 방식은 폐지, 값이 표준과 다르면 자동으로 켜진다.)
@@ -1595,7 +1763,7 @@ class UIDisplay:
             global_thr = self._last_processor.get_global_rms_threshold()
             is_custom = abs(own_thr - global_thr) > 1e-6
             r = 7
-            tcx = x + w - r - 10
+            tcx = x + w - r - 10 - (36 if prepare else 0)
             tcy = y + 5 + r
             if is_custom:
                 pygame.draw.circle(self._screen, _C_BRAND, (tcx, tcy), r)
@@ -1607,23 +1775,17 @@ class UIDisplay:
         # 상태/타이머/게이지/버튼이 들어갈 하단 footer를 제외한 나머지 영역을
         # 전부 채우는 크기로 렌더링하고, 가로 중앙에 배치한다.
         footer_h = 62  # 상태줄(24px) + 게이지 + 버튼 영역에 필요한 고정 높이 — 상태 텍스트가 게이지바에 가려지지 않도록 여유 확보
+        checked = bid in self._checked_burner_ids
         if self.dev_mode:
-            # 개발 모드: 정보가 많아 번호는 콤팩트한 배지로 축소
-            rad = 8
-            cx, cy = x + 10, y + 11
-            pygame.draw.circle(self._screen, _C_BRAND, (cx, cy), rad)
-            id_surf = self._fonts["small"].render(str(bid), True, _C_TEXT_DARK)
-            self._screen.blit(id_surf, id_surf.get_rect(center=(cx, cy)))
             num_zone_h = 20
+            badge = self._number_badge(self._fonts["small"], bid, _C_TEXT_DARK, checked, True)
+            self._screen.blit(badge, badge.get_rect(midleft=(x + 8, y + 12)))
         else:
-            num_str = f"{bid:02d}" if bid >= 10 else str(bid)
             num_zone_h = max(20, h - footer_h)
             num_size = max(22, int(num_zone_h * 0.85))
             num_font = self._dynamic_font(num_size)
-            id_surf = num_font.render(num_str, True, tc)
-            id_x = x + (w - id_surf.get_width()) // 2
-            id_y = y + 2 + max(0, (num_zone_h - id_surf.get_height()) // 2)
-            self._screen.blit(id_surf, (id_x, id_y))
+            badge = self._number_badge(num_font, bid, tc, checked, False)
+            self._screen.blit(badge, badge.get_rect(center=(card_rect.centerx, y + 2 + num_zone_h // 2)))
         body_y = y + num_zone_h + 2
 
         # --- 3. 상태 메시지 및 타이머 — 번호 아래 보조 정보 한 줄 ---
@@ -1688,16 +1850,16 @@ class UIDisplay:
         if bsm.state in (BS.EMPTY, BS.POT_IDLE): start_label = "시작"
         elif bsm.state == BS.POT_STEAMING_FIRST: start_label = "완료"
         elif bsm.state == BS.DONE_FIRST: start_label = "바로 재벌"
-        elif bsm.state == BS.WAIT_SECOND: start_label = "재벌"
+        elif bsm.state == BS.WAIT_SECOND: start_label = "재벌 시작"
         elif bsm.state == BS.POT_STEAMING_SECOND: start_label = "완료"
         else: start_label = "시작"
 
-        bw = (w - 18) // 2
+        bw = (gauge_w - 4) // 2
         bh = 20
         by = y + h - bh - 6
 
         btn_r = pygame.Rect(x + 8, by, bw, bh)
-        btn_s = pygame.Rect(x + 8 + bw + 4, by, bw, bh)
+        btn_s = pygame.Rect(btn_r.right + 4, by, gauge_w - bw - 4, bh)
 
         self._reset_rects[bid] = btn_r
         self._start_rects[bid] = btn_s
@@ -1709,7 +1871,7 @@ class UIDisplay:
         if bsm.state == BS.DONE_FIRST:
             btn_s_color = (253, 126, 20)  # 세련된 오렌지
 
-        self._draw_btn(btn_r, "R", (70, 70, 75), hold_prog)
+        self._draw_btn(btn_r, "초기화", (70, 70, 75), hold_prog)
         self._draw_btn(btn_s, f"{start_label}(S)" if selected else start_label, btn_s_color)
 
     def _draw_triangle(self, rect: pygame.Rect, color, direction: str) -> None:
@@ -1726,7 +1888,7 @@ class UIDisplay:
             fill = pygame.Rect(rect.x, rect.y, int(rect.w * hold), rect.h)
             pygame.draw.rect(self._screen, _C_WARNING_BG, fill, border_radius=4)
         
-        surf = self._fonts["btn"].render(text, True, _C_TEXT_LIGHT)
+        surf = self._button_label(text, True, _C_TEXT_LIGHT)
         self._screen.blit(surf, surf.get_rect(center=rect.center))
 
 def _resolve_font_path() -> str | None:

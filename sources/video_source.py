@@ -9,11 +9,37 @@
         ret, frame = src.read()
 """
 
+import os
 import sys
 import time
 import threading
+from datetime import datetime
 import cv2
 import numpy as np
+
+
+_LOG_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs")
+_LOG_PATH = os.path.join(_LOG_DIR, "camera_signal.log")
+
+
+def _log_signal_event(msg: str) -> None:
+    """카메라 신호 이벤트를 콘솔 + logs/camera_signal.log에 타임스탬프와 함께 남긴다.
+
+    실행을 재시작해도 누적(append)되므로, 여러 세션에 걸친 발생 시각을 모아
+    주기성(예: 매일 특정 시각 반복)을 나중에 분석할 수 있다.
+    """
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{ts}] [CAM-SIGNAL] {msg}"
+    print(line)
+    try:
+        os.makedirs(_LOG_DIR, exist_ok=True)
+        with open(_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+_camera_open_lock = threading.Lock()
 
 
 class VideoSource:
@@ -25,20 +51,32 @@ class VideoSource:
     _DEFAULT_FRAME_WIDTH  = 1920  # 카메라 요청 해상도 (미지원 시 아래 폴백 해상도로 순차 시도)
     _DEFAULT_FRAME_HEIGHT = 1080
     _RESOLUTION_FALLBACKS = ((1280, 720), (640, 480))  # 요청 해상도로 프레임을 못 읽을 때 순서대로 재시도
+    # 신호 복구 후 이 시간(초) 동안 끊김 없이 프레임이 들어와야 "안정"으로 간주 (소스별 signal_stable_sec로 override).
+    # 실측(2026-09): 재연결 직후 수 초간 일부 화구의 body가 검출되지 않는 프레임이 들어오고,
+    # 5초 만에 다시 끊기는(flapping) 경우가 반복됨 → 그 구간 감지 결과로 상태가 리셋되지 않도록 보호.
+    _STABLE_AFTER_RECOVERY = 10.0
+    _RECOVERY_SNAPSHOT_INTERVAL = 600.0  # 복구 직후 프레임 진단 저장 최소 간격 (초, 소스별)
 
-    def __init__(self, source_cfg: dict):
+    def __init__(self, source_cfg: dict, log_event=None):
+        self._log_event = log_event
         self._cfg = source_cfg
         self._cap: cv2.VideoCapture | None = None
         self.failed = False  # 열기 실패 여부
         self._fail_count   = 0
         self._last_reconnect = 0.0
+        self._down_since: float | None = None  # 신호끊김 감지 시각 (monotonic) — 다운타임/주기성 로그용
+        # 연속 정상 프레임 구간의 시작 시각 — None: 끊김 상태, -inf: 시작 후 한 번도 끊긴 적 없음(즉시 안정)
+        self._stable_since: float | None = float("-inf")
+        self._last_recovery_snapshot = float("-inf")
 
         # 캡처 스레드 (카메라 소스 전용)
         self._capture_thread: threading.Thread | None = None
+        self._close_on_exit = False
         self._stop_event: threading.Event = threading.Event()
         self._frame_lock: threading.Lock = threading.Lock()
         self._latest_frame: np.ndarray | None = None
         self._latest_ts: float = 0.0
+        self._last_size = (0, 0)
 
     def open(self) -> None:
         src_type = self._cfg.get("type", "camera")
@@ -89,7 +127,40 @@ class VideoSource:
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
         return cap
 
+    def _event(self, name, **fields):
+        if self._log_event:
+            self._log_event(name, source_id=self._cfg.get("id"), index=self._cfg.get("index"),
+                            device_key=self._cfg.get("device_key"), location=self._cfg.get("device_location"), **fields)
+
     def _open_camera_with_fallback(self, index: int) -> cv2.VideoCapture:
+        from sources.mf_enum import list_cameras
+        key = self._cfg.get("device_key")
+        started = time.monotonic()
+        self._event("camera_open_start", reason="reconnect" if self._down_since is not None else "connect")
+        with _camera_open_lock:
+            try:
+                if key:
+                    index = next((d.index for d in list_cameras() if d.key == key), -1)
+                if index >= 0:
+                    self._cfg["index"] = index
+                    cap = self._open_resolutions(index)
+                    if key and cap.isOpened() and not any(
+                        d.index == index and d.key == key for d in list_cameras()
+                    ):
+                        cap.release()
+                else:
+                    cap = cv2.VideoCapture()
+            except (OSError, cv2.error) as exc:
+                self._event("camera_open_error", error=str(exc))
+                cap = cv2.VideoCapture()
+        if cap.isOpened():
+            self._last_size = (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                               int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+        self._event("camera_open_end", ok=cap.isOpened(), resolution=self._last_size if cap.isOpened() else None,
+                    duration_ms=round((time.monotonic() - started) * 1000, 1))
+        return cap
+
+    def _open_resolutions(self, index: int) -> cv2.VideoCapture:
         """요청 해상도(기본 1920x1080)로 열기 시도 → 실제 프레임을 못 읽으면 더 작은 표준 해상도로 순차 폴백.
 
         일부 카메라/드라이버 조합은 미지원 해상도 요청 시 isOpened()는 True를 반환하면서도
@@ -120,15 +191,73 @@ class VideoSource:
         print(f"[VideoSource] 카메라 index={index}: 시도한 모든 해상도({[primary] + fallbacks})에서 프레임을 읽지 못함")
         return cv2.VideoCapture()  # 닫힌 capture 반환 — 호출부에서 isOpened()==False로 처리
 
+    def _source_tag(self) -> str:
+        return f"source_id={self._cfg.get('id', '?')} index={self._cfg.get('index', '?')}"
+
+    def _mark_down(self) -> None:
+        """연속 실패가 임계치에 도달한 최초 시점에만 1회 기록 (재시도 중 스팸 방지)."""
+        self._stable_since = None
+        if self._down_since is None:
+            self._down_since = time.monotonic()
+            self._event("camera_down", consecutive_failures=self._fail_count)
+            _log_signal_event(f"신호끊김감지 {self._source_tag()} (연속 {self._fail_count}프레임 실패)")
+
+    def _mark_recovered(self, frame: np.ndarray | None = None) -> None:
+        if self._down_since is not None:
+            now = time.monotonic()
+            downtime = now - self._down_since
+            self._down_since = None
+            self._stable_since = now
+            h, w = frame.shape[:2] if frame is not None else (0, 0)
+            _log_signal_event(f"신호복구 {self._source_tag()} (다운타임 {downtime:.1f}s, 프레임 {w}x{h})")
+            self._event("camera_recovered", resolution=[w, h], downtime_sec=round(downtime, 2))
+            self._save_recovery_snapshot(frame, now)
+
+    def _save_recovery_snapshot(self, frame: np.ndarray | None, now: float) -> None:
+        """복구 직후 첫 프레임을 logs/frames/recover_*.jpg로 저장 — 재연결 직후 검출 실패 원인 진단용."""
+        if frame is None or now - self._last_recovery_snapshot < self._RECOVERY_SNAPSHOT_INTERVAL:
+            return
+        self._last_recovery_snapshot = now
+        try:
+            out_dir = os.path.join(_LOG_DIR, "frames")
+            os.makedirs(out_dir, exist_ok=True)
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            cv2.imwrite(os.path.join(out_dir, f"recover_{ts}_cam{self._cfg.get('id', '?')}.jpg"), frame)
+        except Exception:
+            pass
+
+    @property
+    def receiving_frames(self) -> bool:
+        """캡처 실패나 오래된 버퍼 없이 수신 중인지 (복구 후 감지 유예시간 제외)."""
+        if self._cfg.get("type", "camera") != "camera":
+            return True
+        if self.failed or self._stop_event.is_set():
+            return False
+        if self._capture_thread is not None and time.monotonic() - self._latest_ts > self._STALE_THRESHOLD:
+            return False
+        return self._fail_count == 0 and self._down_since is None
+
+    @property
+    def signal_stable(self) -> bool:
+        """현재 수신 상태와 복구 유예시간을 모두 만족해야 감지에 사용한다."""
+        if self._cfg.get("type", "camera") != "camera":
+            return True
+        if not self.receiving_frames:
+            return False
+        since = self._stable_since
+        required = self._cfg.get("signal_stable_sec", self._STABLE_AFTER_RECOVERY)
+        return since is not None and time.monotonic() - since >= required
+
     def _try_reconnect(self) -> None:
         """카메라 재연결 시도 (카메라 소스 전용)."""
-        import time
+        if self._stop_event.is_set():
+            return
         now = time.monotonic()
         if now - self._last_reconnect < self._RECONNECT_COOLDOWN:
             return
         self._last_reconnect = now
         index = self._cfg.get("index", 0)
-        print(f"[VideoSource] 재연결 시도: index={index}")
+        _log_signal_event(f"재연결 시도 {self._source_tag()}")
         if self._cap is not None:
             self._cap.release()
             self._cap = None
@@ -138,11 +267,11 @@ class VideoSource:
             self._cap = cap
             self._fail_count = 0
             self.failed = False
-            print(f"[VideoSource] 재연결 성공: index={index}")
+            _log_signal_event(f"재연결 성공 {self._source_tag()}")
         else:
             cap.release()
             self._cap = None
-            print(f"[VideoSource] 재연결 실패: index={index}")
+            _log_signal_event(f"재연결 실패 {self._source_tag()}")
 
     def read(self) -> tuple[bool, np.ndarray | None]:
         """프레임 한 장 읽기. 파일 끝이면 처음부터 루프."""
@@ -152,6 +281,7 @@ class VideoSource:
             if self._cfg.get("type", "camera") == "camera":
                 self._fail_count += 1
                 if self._fail_count >= self._RECONNECT_THRESHOLD:
+                    self._mark_down()
                     self._try_reconnect()
             return False, None
 
@@ -166,8 +296,10 @@ class VideoSource:
             if not ret:
                 self._fail_count += 1
                 if self._fail_count >= self._RECONNECT_THRESHOLD:
+                    self._mark_down()
                     self._try_reconnect()
             else:
+                self._mark_recovered(frame)
                 self._fail_count = 0
 
         # 파일 소스: target_fps 기준으로 프레임 스킵 (실시간 카메라와 동일한 시간축 유지)
@@ -221,10 +353,11 @@ class VideoSource:
         if self._capture_thread is not None and self._capture_thread.is_alive():
             return
         self._capture_fps = fps
+        self._close_on_exit = False
         self._stop_event.clear()
         idx = self._cfg.get("index", 0)
         self._capture_thread = threading.Thread(
-            target=self._capture_loop,
+            target=self._run_capture,
             name=f"cam-{idx}",
             daemon=True,
         )
@@ -234,8 +367,19 @@ class VideoSource:
         """캡처 스레드 정지 (release() 전에 호출)."""
         self._stop_event.set()
         if self._capture_thread is not None:
-            self._capture_thread.join(timeout=3.0)
+            self._capture_thread.join()
             self._capture_thread = None
+
+    def _run_capture(self):
+        try:
+            self._capture_loop()
+        finally:
+            if self._close_on_exit:
+                self._close_capture()
+
+    @property
+    def release_pending(self):
+        return self._close_on_exit and self._capture_thread is not None and self._capture_thread.is_alive()
 
     def _capture_loop(self) -> None:
         """백그라운드 캡처 루프 — 최신 프레임을 슬롯에 유지."""
@@ -261,7 +405,11 @@ class VideoSource:
 
         캡처 스레드가 없으면(파일 소스 등) 기존 read()로 폴백.
         """
+        if self._stop_event.is_set():
+            return False, None
         if self._capture_thread is None:
+            if self.failed and self._cap is None:
+                return False, None
             return self.read()
         with self._frame_lock:
             frame = self._latest_frame
@@ -275,7 +423,16 @@ class VideoSource:
     # ── 자원 해제 ──────────────────────────────────────────────────────────────
 
     def release(self) -> None:
-        self.stop_capture()  # 스레드 먼저 정지 후 cap 해제
+        self._close_on_exit = True
+        self._stop_event.set()
+        if self._capture_thread is not None:
+            self._capture_thread.join(timeout=0.25)
+            if self._capture_thread.is_alive():
+                return  # The reader owns the handle until its native call returns.
+            self._capture_thread = None
+        self._close_capture()
+
+    def _close_capture(self):
         if self._cap is not None:
             self._cap.release()
             self._cap = None
@@ -289,6 +446,8 @@ class VideoSource:
 
     @property
     def frame_size(self) -> tuple[int, int]:
+        if self._cfg.get("type", "camera") == "camera":
+            return self._last_size
         if self._cap is None:
             return (640, 480)
         w = int(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH))

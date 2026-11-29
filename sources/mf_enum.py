@@ -1,85 +1,89 @@
-"""
-카메라 열거 모듈 (Windows PnP + MF 기반)
+"""Enumerate Media Foundation capture identities in the same order as OpenCV MSMF.
 
-PnP LocationInfo : USB 포트 경로 — 같은 포트에 꽂는 한 재부팅·재연결 후에도 동일.
-MSMF index       : 런타임 열거 순서 — USB 토폴로지가 바뀌면 달라질 수 있음.
-
-add_camera() 시점에 "미등록 LocationInfo ↔ 미사용 MSMF index" 1:1 매핑을 저장해
-각 물리 카메라가 항상 하나의 소스 ID를 유지하도록 한다.
+Enumeration reads activation attributes only; it never activates a camera.
 """
-import subprocess
-import json
+import ctypes
+from dataclasses import dataclass
 import sys
-from dataclasses import dataclass, field
+import uuid
 
 
-@dataclass
+@dataclass(frozen=True)
 class CameraDevice:
-    location: str       # USB 포트 경로 (안정 ID, 예: "0003.0000.0000.007.001...")
-    instance_id: str    # PnP InstanceId (예: "USB\\VID_5843&PID_7884&MI_00\\7&21388847&0&0000")
-    name: str           # 표시 이름 (예: "2k usb Camera Redeagle")
+    index: int
+    key: str
+    location: str
 
 
 def list_cameras() -> list[CameraDevice]:
-    """
-    현재 연결된(Status=OK) 카메라 장치 목록을 LocationInfo 오름차순으로 반환.
-    Windows 전용; 다른 플랫폼에서는 빈 목록 반환.
-    """
     if sys.platform != "win32":
-        return []
+        return [CameraDevice(i, f"index:{i}", "") for i in range(10)]
+    import winreg
+
+    pointer = ctypes.c_void_p
+    uint = ctypes.c_uint32
+    ole = ctypes.windll.ole32
+    platform = ctypes.windll.mfplat
+
+    def guid(value):
+        return ctypes.create_string_buffer(uuid.UUID(value).bytes_le)
+
+    def call(obj, slot, types, *args):
+        table = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(pointer))).contents
+        method = ctypes.WINFUNCTYPE(ctypes.c_long, pointer, *types)(table[slot])
+        return method(obj, *args)
+
+    def check(status):
+        if status < 0:
+            raise OSError(f"Media Foundation HRESULT 0x{status & 0xffffffff:08x}")
+
+    # IMFAttributes::SetGUID and GetAllocatedString, as declared in mfobjects.h.
+    source_type = guid("c60ac5fe-252a-478f-a0ef-bc8fa5f7cad3")
+    video = guid("8ac3587a-4ae7-42d8-99e0-0a6013eef90f")
+    symbolic_link = guid("58f0aad8-22bf-4f8a-bb3d-d2c4978c6e2f")
+    com = ole.CoInitializeEx(None, 0)
+    if com != -2147417850:  # RPC_E_CHANGED_MODE: the caller already initialized COM.
+        check(com)
+    attributes = pointer()
+    devices = ctypes.POINTER(pointer)()
+    count = uint()
+    started = False
     try:
-        return _pnp_enumerate()
-    except Exception as e:
-        print(f"[mf_enum] 카메라 열거 실패: {e}")
-        return []
-
-
-def find_unclaimed(used_locations: set[str]) -> list[CameraDevice]:
-    """현재 연결된 카메라 중 config에 등록되지 않은 것만 반환."""
-    return [c for c in list_cameras() if c.location not in used_locations]
-
-
-# ── 내부 구현 ──────────────────────────────────────────────────────────────────
-
-_PS_SCRIPT = """
-$cams = Get-PnpDevice -Class Camera | Where-Object Status -eq OK
-if ($null -eq $cams) { Write-Output '[]'; exit }
-if ($cams -isnot [array]) { $cams = @($cams) }
-$result = @()
-foreach ($c in $cams) {
-    $loc = (Get-PnpDeviceProperty -InstanceId $c.InstanceId `
-            -KeyName DEVPKEY_Device_LocationInfo `
-            -ErrorAction SilentlyContinue).Data
-    $result += [PSCustomObject]@{
-        name       = $c.FriendlyName
-        instance_id = $c.InstanceId
-        location   = if ($loc) { $loc } else { '' }
-    }
-}
-$result | ConvertTo-Json -Depth 2 -Compress
-"""
-
-
-def _pnp_enumerate() -> list[CameraDevice]:
-    r = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", _PS_SCRIPT],
-        capture_output=True, text=True, timeout=15,
-    )
-    if r.returncode != 0 or not r.stdout.strip():
-        return []
-
-    raw = json.loads(r.stdout.strip())
-    if isinstance(raw, dict):
-        raw = [raw]
-
-    devices = [
-        CameraDevice(
-            location=item.get("location") or "",
-            instance_id=item.get("instance_id") or "",
-            name=item.get("name") or "",
-        )
-        for item in raw
-    ]
-    # LocationInfo 기준 정렬 → USB 토폴로지 순서 (MSMF 열거 순서와 일치하는 경향)
-    devices.sort(key=lambda d: d.location)
-    return devices
+        check(platform.MFStartup(0x20070, 1))
+        started = True
+        check(platform.MFCreateAttributes(ctypes.byref(attributes), 1))
+        check(call(attributes, 24, [pointer, pointer], source_type, video))
+        check(ctypes.windll.mf.MFEnumDeviceSources(
+            attributes, ctypes.byref(devices), ctypes.byref(count)))
+        result = []
+        for index in range(count.value):
+            value = pointer()
+            length = uint()
+            check(call(pointer(devices[index]), 13, [pointer, pointer, pointer],
+                       symbolic_link, ctypes.byref(value), ctypes.byref(length)))
+            try:
+                key = ctypes.wstring_at(value).casefold()
+            finally:
+                ole.CoTaskMemFree(value)
+            parts = key.removeprefix('\\\\?\\').split("#")
+            location = ""
+            if len(parts) >= 3:
+                instance_path = '\\'.join(["SYSTEM", "CurrentControlSet", "Enum", *parts[:3]])
+                try:
+                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, instance_path) as entry:
+                        location = winreg.QueryValueEx(entry, "LocationInformation")[0]
+                except OSError:
+                    pass
+            result.append(CameraDevice(index, key, location))
+        return result
+    finally:
+        if devices:
+            for i in range(count.value):
+                call(pointer(devices[i]), 2, [])
+            ole.CoTaskMemFree(devices)
+        if attributes:
+            call(attributes, 2, [])
+        if started:
+            platform.MFShutdown()
+        if com >= 0:
+            ole.CoUninitialize()

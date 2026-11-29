@@ -297,7 +297,8 @@ dependencies = [
   ],
   "ui": {
     "layout_cols": 16,
-    "window_size": [1280, 720]
+    "window_size": [1280, 720],
+    "detect_fps": 3.3
   },
   "optical_flow": {
     "rms_threshold": 0.20,
@@ -359,3 +360,28 @@ dependencies = [
   `Stabilizer.stabilize()`가 이전 프레임과 `shape`가 다름을 감지해 특징점을 새로 잡고
   해당 프레임은 보정 없이 통과시킴 (`calcOpticalFlowPyrLK`는 크기가 다른 두 프레임을
   넣으면 죽으므로).
+
+### 4. 카메라 신호 불안정 구간 상태 보호 (2026-09)
+
+- **현상**: 카메라 끊김 → 재연결 직후 수 초간 일부 화구의 body가 검출되지 않는 프레임이
+  들어오고(5초 만에 다시 끊기는 flapping 동반), 끊김 중엔 얼어붙은 그 프레임이 최대 5초간
+  반복 입력됨 → `pot_absent_threshold` 누적 → **그 화구들만** WAIT_SECOND→EMPTY→POT_IDLE 롤백.
+  (프레임이 `None`일 때만 오프라인으로 보던 기존 보호로는 못 막음)
+- **조치**: `VideoSource.signal_stable` — 읽기 실패 중(`_fail_count>0`)이거나 신호 복구 후
+  `signal_stable_sec`(기본 10초, 소스별 override) 동안 끊김 없이 프레임이 들어오기 전까지 False.
+  `FrameProcessor`는 False인 소스를 오프라인과 동일하게 처리(상태 보존, 타이머는 정상 진행)하고,
+  안정 복귀 시 해당 카메라 Stabilizer와 소속 화구 optical flow를 초기화. UI 카메라 헤더에
+  "재연결 안정화 중 (상태 유지)" 표시. 복구 직후 첫 프레임은 `logs/frames/recover_*.jpg`로 저장.
+- **테스트**: `uv run python tests/test_signal_gating.py` (카메라·모델 불필요)
+
+### 5. 감지 주기 고정 `ui.detect_fps` (2026-09)
+
+- optical flow `window_frames/trigger_frames`, `pot_absent_threshold`는 **프레임 수** 단위라
+  감지 주기가 바뀌면 판정 시간(=민감도)이 같이 바뀐다. 4캠 매장은 메인스레드 포화로 설정값(10)이
+  아닌 실측 ~3.3회/초로 돌며 그 속도에서 튜닝되어 있었음 → `detect_fps: 3.3`으로 고정.
+  부하 최적화로 루프가 빨라져도 판정 동작은 유지되고 남는 시간은 유휴 CPU가 됨.
+- 감지 주기를 올리려면(더 빠른 반응) threshold·window 재튜닝이 함께 필요.
+- 실측 감지 주기는 로그 snapshot의 `detect_fps`로 확인. 로그에는 카메라별 `stable`,
+  `stab_dx/dy`, 화구별 `body_detected`도 기록됨 (재연결 직후 검출 실패 원인 진단용).
+- Stabilizer 코너 검출은 `stabilizer.feature_scale`(기본 0.5, 절반 해상도)에서 수행 —
+  1.0이면 기존(원본 해상도) 방식.

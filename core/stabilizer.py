@@ -51,6 +51,8 @@ class Stabilizer:
 
         self._ransac_thr  = stab_cfg.get("ransac_threshold", 3.0)
         self._min_inliers = stab_cfg.get("min_inliers", 6)
+        # 코너 검출 해상도 배율 (0.5 = 가로세로 절반에서 검출, 1.0 = 원본 — 기존 동작)
+        self._feature_scale = float(stab_cfg.get("feature_scale", 0.5))
 
         # EMA 스무딩: 보정량을 급격히 적용하지 않고 서서히 적용
         # alpha=1.0: 즉시 적용(스무딩 없음), alpha=0.1: 매우 부드럽게
@@ -157,14 +159,33 @@ class Stabilizer:
         return stabilized
 
     def _detect_features(self, gray: np.ndarray) -> np.ndarray:
-        """goodFeaturesToTrack을 사용하여 추적하기 좋은 특징점(코너) 검출. 실패 시 fallback_grid 반환"""
-        pts = cv2.goodFeaturesToTrack(
-            gray, 
-            maxCorners=100, 
-            qualityLevel=0.03, 
-            minDistance=30, 
-            blockSize=7
-        )
+        """goodFeaturesToTrack을 사용하여 추적하기 좋은 특징점(코너) 검출. 실패 시 fallback_grid 반환
+
+        feature_scale < 1: 축소 영상에서 코너를 찾고 원본 좌표로 환산 (2026-09 부하 절감).
+          1080p 원본 코너 검출이 카메라당 ~26ms로 메인루프의 최대 비용이었음. 코너는 LK 추적의
+          시작점일 뿐이고 추적(calcOpticalFlowPyrLK)·보정(warpAffine)은 원본 해상도 그대로라
+          보정량 정확도는 유지된다. feature_scale=1.0 이면 기존 방식.
+        """
+        s = self._feature_scale
+        if s < 1.0:
+            small = cv2.resize(gray, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+            pts = cv2.goodFeaturesToTrack(
+                small,
+                maxCorners=100,
+                qualityLevel=0.03,
+                minDistance=max(1.0, 30 * s),
+                blockSize=7,
+            )
+            if pts is not None:
+                pts = ((pts + 0.5) / s - 0.5).astype(np.float32)   # 축소 픽셀 중심 → 원본 좌표
+        else:
+            pts = cv2.goodFeaturesToTrack(
+                gray,
+                maxCorners=100,
+                qualityLevel=0.03,
+                minDistance=30,
+                blockSize=7
+            )
         if pts is None or len(pts) < self._min_inliers:
             # 밋밋한 화면에서 특징점이 너무 적으면 기존 Grid 방식으로 Fallback
             h, w = gray.shape[:2]

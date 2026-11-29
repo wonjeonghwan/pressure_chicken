@@ -21,6 +21,8 @@ Phase 1 (Stabilizer) + Phase 2 (OpticalFlow) 통합 파이프라인:
 from __future__ import annotations
 
 import math
+import time
+from core.roi import reference_size, same_aspect, scale_roi
 
 import numpy as np
 
@@ -87,13 +89,8 @@ class FrameProcessor:
 
 
 
-        # 화구별 캘리브레이션 앵커 포인트
-        self._anchors: dict[int, tuple[int, int]] = {}
-        for b in burner_cfgs:
-            roi = b.get("roi")
-            if roi:
-                x, y, w, h = roi
-                self._anchors[b["id"]] = (x + w // 2, y + h // 2)
+        self.inference_ms = 0.0
+        self._frame_sizes = {}
 
         self._frame_cache:      dict[int, np.ndarray | None] = {}
         self._stabilized_cache: dict[int, np.ndarray | None] = {}
@@ -101,6 +98,8 @@ class FrameProcessor:
             b["id"]: BurnerState.EMPTY for b in burner_cfgs
         }
         self._body_ttl: dict[int, int] = {b["id"]: 0 for b in burner_cfgs}
+        # 신호 불안정(오프라인 포함) 구간에 있는 source_id — 안정 복귀 시 보정/흐름 상태 초기화용
+        self._src_unstable: set[int] = set()
 
         # UI 오버레이용 마지막 감지 결과
         self.last_matched_boxes: dict[int, tuple[int, int, int, int]] = {}
@@ -114,6 +113,54 @@ class FrameProcessor:
 
     def oflow(self, bid: int) -> "OpticalFlowDetector | None":
         return self._oflow.get(bid)
+
+    def stabilizer(self, source_id: int) -> "Stabilizer | None":
+        return self._stabilizers.get(source_id)
+
+    def retain_tracking(self, previous, new_ids):
+        """A layout/save operation should not restart unaffected vibration windows."""
+        for sid in self._stabilizers.keys() & previous._stabilizers.keys():
+            self._stabilizers[sid] = previous._stabilizers[sid]
+            if sid in previous._frame_sizes:
+                self._frame_sizes[sid] = previous._frame_sizes[sid]
+            if sid in previous._src_unstable:
+                self._src_unstable.add(sid)
+        for bid, cfg in self._burner_map.items():
+            old = previous._burner_map.get(bid)
+            if old is None or bid in new_ids or any(
+                cfg.get(key) != old.get(key) for key in ("source_id", "roi", "optical_flow")
+            ):
+                continue
+            for name in ("_oflow", "_body_ttl", "_prev_states", "last_matched_boxes",
+                         "last_weight_boxes", "last_mask_xys", "last_centroids",
+                         "last_vent_boxes", "last_weight_candidate_boxes"):
+                previous_values = getattr(previous, name)
+                if bid in previous_values:
+                    getattr(self, name)[bid] = previous_values[bid]
+
+    def reset_source(self, sid):
+        self._src_unstable.add(sid)
+        for bid, cfg in self._burner_map.items():
+            if cfg["source_id"] == sid:
+                for cache in (self.last_matched_boxes, self.last_weight_boxes, self.last_mask_xys,
+                              self.last_centroids, self.last_vent_boxes, self.last_weight_candidate_boxes):
+                    cache.pop(bid, None)
+                self._body_ttl[bid] = 0
+                self._oflow[bid].reset()
+
+    def prepare_second(self, bid):
+        if not self._registry.get(bid).prepare_second():
+            return False
+        self._oflow[bid].reset()
+        self._registry.get(bid).vibration_score = 0.0
+        return True
+
+    def source_stable(self, source_id: int) -> bool:
+        """신호가 안정적이어서 감지 결과가 상태머신에 반영되는 소스인지 (UI 표시용)."""
+        return getattr(self._sources.get(source_id), "signal_stable", True)
+
+    def source_receiving(self, source_id: int) -> bool:
+        return getattr(self._sources.get(source_id), "receiving_frames", True)
 
     # ── 화구별 rms_threshold 단독(override) 설정 — 개발자 모드 UI용 ──────────
     def _burner_flow_override(self, b: dict) -> dict:
@@ -169,6 +216,9 @@ class FrameProcessor:
             if not roi:
                 continue
             sid = b.get("source_id", 0)
+            if source_resolution and all(source_resolution):
+                ref = reference_size(self._sources_by_id[sid], source_resolution)
+                roi = scale_roi(roi, ref, source_resolution)
             per_src.setdefault(sid, []).append(tuple(roi))
 
         out: dict[int, dict] = {}
@@ -207,9 +257,19 @@ class FrameProcessor:
         파일 소스:   read()      — 기존 동기 방식 유지 (frame skip 타이밍 보존).
         """
         frames: dict[int, np.ndarray | None] = {}
+        latest = {}
         for src_id, src in self._sources.items():
-            ret, frame = src.get_latest()
+            if src not in latest:
+                latest[src] = src.get_latest()
+            ret, frame = latest[src]
             frames[src_id] = frame if ret else None
+            if ret and frame is not None:
+                size = frame.shape[1], frame.shape[0]
+                sc = self._sources_by_id[src_id]
+                sc.setdefault("roi_reference_size", list(reference_size(sc, size)))
+                if src_id in self._frame_sizes and self._frame_sizes[src_id] != size:
+                    self.reset_source(src_id)
+                self._frame_sizes[src_id] = size
         self._frame_cache = frames
         return {sid: f for sid, f in frames.items() if f is not None}
 
@@ -229,6 +289,7 @@ class FrameProcessor:
                 bsm.weight_class_count = 0
                 self._body_ttl[bid] = 0
 
+        self.inference_ms = 0.0
         frames = self._frame_cache
         detections: dict[int, tuple[bool, bool]] = {}
 
@@ -238,11 +299,20 @@ class FrameProcessor:
 
         for src_id, burner_ids in src_burners.items():
             frame = frames.get(src_id)
+            src = self._sources.get(src_id)
+            stable = frame is not None and getattr(src, "signal_stable", True)
 
-            if frame is None:
-                # 카메라 오프라인 → pot_absent_count 누적을 막으면서 타이머는 정상 진행
+            if frame is not None:
+                size = frame.shape[1], frame.shape[0]
+                reference = reference_size(self._sources_by_id[src_id], size)
+                stable = stable and same_aspect(reference, size)
+
+            if not stable:
+                # 카메라 오프라인 또는 신호 불안정(얼어붙은 프레임 / 재연결 직후 유예 구간)
+                # → 감지 결과를 믿지 않고 pot_absent_count 누적을 막으면서 타이머는 정상 진행
                 # EMPTY: (False,False) → EMPTY 유지
                 # 그 외: (True,False) → 현재 상태 보존 + STEAMING 타이머 완료 시 정상 전환
+                self._src_unstable.add(src_id)
                 for bid in burner_ids:
                     if self._registry.get(bid).state == BurnerState.EMPTY:
                         detections[bid] = (False, False)
@@ -250,18 +320,34 @@ class FrameProcessor:
                         detections[bid] = (True, False)
                 continue
 
+            if src_id in self._src_unstable:
+                # 안정 복귀 — 끊기기 전 프레임 기준으로 쌓인 흔들림 보정/흐름 히스토리를 버린다.
+                # (그대로 두면 옛 프레임↔새 프레임 차이가 흔들림·진동으로 잡혀
+                #  보정이 틀어지거나 WAIT_SECOND에서 재벌이 잘못 시작될 수 있음)
+                self._src_unstable.discard(src_id)
+                stab = self._stabilizers.get(src_id)
+                if stab:
+                    stab.reset()
+                for bid in burner_ids:
+                    self._oflow[bid].reset()
+                    self._body_ttl[bid] = 0
+
             # ── Phase 1: 카메라 흔들림 보정 ──────────────────────────────
             stab = self._stabilizers.get(src_id)
             stabilized = stab.stabilize(frame) if stab else frame
             self._stabilized_cache[src_id] = stabilized
 
+            rois = {
+                bid: scale_roi(self._burner_map[bid]["roi"], reference, size)
+                for bid in burner_ids if self._burner_map[bid].get("roi")
+            }
             # ── YOLO 추론 (보정된 프레임) ────────────────────────────────
             min_x, min_y = float('inf'), float('inf')
             max_x, max_y = 0.0, 0.0
             min_short_side = float('inf')   # 동적 margin 계산용
             has_roi = False
             for bid in burner_ids:
-                roi = self._burner_map[bid].get("roi")
+                roi = rois.get(bid)
                 if roi:
                     rx, ry, rw, rh = roi
                     min_x = min(min_x, rx)
@@ -282,14 +368,18 @@ class FrameProcessor:
                 cx2 = min(fw, int(max_x) + margin)
                 cy2 = min(fh, int(max_y) + margin)
                 crop = stabilized[cy1:cy2, cx1:cx2]
+                started = time.perf_counter()
                 dets = self._detector.detect(crop)
+                self.inference_ms += (time.perf_counter() - started) * 1000
                 for d in dets:
                     d.x1 += cx1; d.x2 += cx1
                     d.y1 += cy1; d.y2 += cy1
                     if d.mask_xy is not None:
                         d.mask_xy = d.mask_xy + np.array([[cx1, cy1]], dtype=np.float32)
             else:
+                started = time.perf_counter()
                 dets = self._detector.detect(stabilized)
+                self.inference_ms += (time.perf_counter() - started) * 1000
 
             bodies  = [d for d in dets if d.class_id == CLASS_POT_BODY]
             weights = [d for d in dets if d.class_id == CLASS_POT_WEIGHT]
@@ -300,7 +390,7 @@ class FrameProcessor:
             matched_bodies: dict[int, tuple[int, int, int, int]] = {}
             body_candidates: list[tuple[float, int, int]] = []  # (dist, bid, body_idx)
             for bid in burner_ids:
-                roi = self._burner_map[bid].get("roi")
+                roi = rois.get(bid)
                 if not roi:
                     continue
                 rx, ry, rw, rh = roi
@@ -339,7 +429,7 @@ class FrameProcessor:
                 # body 검출이 비정상적으로 크거나 어긋나면 ±15% window가 자기 캘리브레이션
                 # roi를 벗어나 옆 화구 영역까지 침범할 수 있음 (실측: 13번 화구가 11번의
                 # vent를 자기 weight로 채간 사례) — roi와 교집합으로 클리핑해 화구 간 오염 방지.
-                roi = self._burner_map[bid].get("roi")
+                roi = rois.get(bid)
                 if roi:
                     rx, ry, rw, rh = roi
                     wx1 = max(wx1, rx)
@@ -411,7 +501,7 @@ class FrameProcessor:
             for bid in burner_ids:
                 if self._registry.get(bid).state not in _DONE_STATES:
                     continue
-                roi = self._burner_map[bid].get("roi")
+                roi = rois.get(bid)
                 if not roi:
                     continue
                 rx, ry, rw, rh = roi

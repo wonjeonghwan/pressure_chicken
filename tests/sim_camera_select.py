@@ -62,6 +62,8 @@ def main():
     pygame.image.save(display._screen, out1)
     print(f"      스크린샷: {out1}")
 
+    # 두 번의 독립 클릭을 재현한다. 0.4초 이내의 두 번째 클릭은 풀뷰 전환이다.
+    pygame.time.wait(450)
     # ─ 시나리오 2: 같은 셀 다시 클릭 → 선택 해제 ─
     print(f"\n[sim] Cam-2 다시 클릭 → 선택 해제")
     display._on_mouse_down(center)

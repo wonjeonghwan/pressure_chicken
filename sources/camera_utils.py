@@ -1,21 +1,29 @@
 import json
+import os
+import tempfile
 import sys
 import cv2
 from sources.video_source import VideoSource
 
 
-def save_config(path: str | None, config: dict) -> None:
+def save_config(path: str | None, config: dict) -> bool:
     if path is None:
-        return
+        return True
+    temp_path = None
     try:
-        _path = config.pop("_path", None)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(config, f, ensure_ascii=False, indent=2)
-        if _path is not None:
-            config["_path"] = _path
-        print(f"[camera_utils] config 저장: {path}")
-    except Exception as e:
-        print(f"[camera_utils] config 저장 실패: {e}")
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False,
+                                         dir=os.path.dirname(os.path.abspath(path))) as f:
+            temp_path = f.name
+            json.dump({k: v for k, v in config.items() if k != "_path"},
+                      f, ensure_ascii=False, indent=2)
+        os.replace(temp_path, path)
+        return True
+    except (OSError, ValueError, TypeError) as err:
+        print(f"[camera_utils] 설정 저장 실패: {err}")
+        return False
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.unlink(temp_path)
 
 
 def _probe_index(index: int) -> bool:

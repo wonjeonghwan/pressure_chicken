@@ -17,7 +17,10 @@ import cv2
 import numpy as np
 
 from sources.video_source import VideoSource
-from sources.camera_utils import switch_camera
+from core.roi import reference_size, same_aspect, scale_roi
+from sources.camera_pool import CameraPool, CameraWorker
+from sources.camera_utils import save_config
+from sources.mf_enum import list_cameras
 
 
 # ── 마우스 콜백 상태 ────────────────────────────────────────────────────────
@@ -66,7 +69,7 @@ def run_calibration(config_path: str, config: dict | None = None) -> None:
       r            : 현재 드래그 다시 그리기
       Q            : 저장 후 종료
     """
-    global _drag_done, _drag_start, _drag_end
+    global _drag_done, _drag_start, _drag_end, _dragging
 
     if config is None:
         if not os.path.exists(config_path):
@@ -81,16 +84,19 @@ def run_calibration(config_path: str, config: dict | None = None) -> None:
         print("[캘리브레이션] sources 설정이 없습니다.")
         sys.exit(1)
 
-    sources: dict[int, VideoSource] = {}
-    for sc in sources_cfg:
+    sc = sources_cfg[0]
+    current_src = sc["id"]
+    camera = sc.get("type", "camera") == "camera"
+    pool = CameraPool(15)
+    if camera:
+        vs = pool.start(sc, list_cameras()).source
+    else:
         vs = VideoSource(sc)
         vs.open()
-        sources[sc["id"]] = vs
-
+    worker = CameraWorker(pool)
+    pending = None
     grid_cols = config.get("ui", {}).get("grid_cols", 6)
-
-    burners: list[dict] = []   # 새로 정의할 화구 목록
-    current_src = 0             # 현재 사용 중인 source_id
+    burners: list[dict] = []
 
     print("=" * 60)
     print("ROI 캘리브레이션  (화구 위치를 직접 그려주세요)")
@@ -109,20 +115,34 @@ def run_calibration(config_path: str, config: dict | None = None) -> None:
     _drag_start = (0, 0)
     _drag_end   = (0, 0)
 
-    vs = sources.get(current_src)
-
     while True:
-        if vs is not None and not vs.failed:
-            ret, frame = vs.read()
-            base = frame.copy() if (ret and frame is not None) else np.zeros((480, 640, 3), dtype=np.uint8)
+        if pending is not None and pending.done():
+            try:
+                binding = pending.result()
+                if binding is not None:
+                    dev = binding.device
+                    vs = binding.source
+                    sc.update(index=dev.index, device_key=dev.key, device_location=dev.location)
+            except (OSError, cv2.error) as err:
+                print(f"[캘리브레이션] 카메라 전환 실패: {err}")
+            finally:
+                pending = None
+        ret, frame = vs.get_latest()
+        base = frame if ret else np.zeros((480, 640, 3), dtype=np.uint8)
+        size = base.shape[1], base.shape[0]
+        reference = reference_size(sc, size)
+        editable = ret and vs.signal_stable and same_aspect(reference, size) and pending is None
+        if editable:
+            sc.setdefault("roi_reference_size", list(reference))
         else:
-            base = np.zeros((480, 640, 3), dtype=np.uint8)
+            _drag_done = False
+            _dragging = False
 
         display = base.copy()
 
         # 확정된 화구 ROI (초록)
-        for b in burners:
-            rx, ry, rw, rh = b["roi"]
+        for b in burners if editable else []:
+            rx, ry, rw, rh = scale_roi(b["roi"], reference, size)
             cv2.rectangle(display, (rx, ry), (rx + rw, ry + rh), (0, 200, 0), 2)
             cv2.putText(display, str(b["id"]), (rx + 5, ry + 24),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 220, 0), 2)
@@ -146,7 +166,7 @@ def run_calibration(config_path: str, config: dict | None = None) -> None:
             break
 
         if key in (13, 32):  # Space / Enter → 확정
-            if _drag_done:
+            if _drag_done and editable:
                 roi = _to_roi(_drag_start, _drag_end)
                 if roi[2] > 5 and roi[3] > 5:
                     idx     = len(burners)
@@ -157,7 +177,7 @@ def run_calibration(config_path: str, config: dict | None = None) -> None:
                         "countdown_first": 720,
                         "countdown_second": 300,
                         "grid_pos":        grid_pos,
-                        "roi":             roi,
+                        "roi":             scale_roi(roi, size, reference),
                     })
                     print(f"  화구 {next_id}번 확정: roi={roi}  grid={grid_pos}")
                     _drag_done  = False
@@ -178,36 +198,21 @@ def run_calibration(config_path: str, config: dict | None = None) -> None:
             _drag_done = False
             print("  다시 그리기.")
 
-        elif key in (ord("c"), ord("C")):  # 카메라 전환
-            # 현재 source_id는 0으로 고정되어 있음 (calibration.py 구조상)
-            current_vs = sources.get(current_src)
-            if current_vs:
-                # VideoSource.get_index() 같은게 없으므로 config에서 가져와야 함
-                # 하지만 VideoSource 객체에 정보를 담아두지 않았으므로...
-                # 일단 config에서 현재 index를 찾습니다.
-                current_idx = 0
-                for sc in config.get("sources", []):
-                    if sc.get("id") == current_src:
-                        current_idx = sc.get("index", 0)
-                        break
-                
-                new_idx = switch_camera(
-                    sources, current_src, current_idx,
-                    config=config, config_path=config_path
-                )
-                vs = sources.get(current_src) # 갱신된 소스
-                print(f"  카메라 인덱스 변경됨: {current_idx} -> {new_idx}")
+        elif key in (ord("c"), ord("C")) and camera and pending is None:
+            pending = worker.submit(pool.select, dict(sc))
+            _drag_done = _dragging = False
 
+    worker.close()
+    if not camera:
+        vs.release()
     cv2.destroyAllWindows()
-    for s in sources.values():
-        s.release()
 
     if not burners:
         print("[캘리브레이션] 화구 미정의. 저장하지 않습니다.")
         return
 
     config["burners"] = burners
-    with open(config_path, "w", encoding="utf-8") as f:
-        json.dump(config, f, ensure_ascii=False, indent=2)
+    if not save_config(config_path, config):
+        return
 
     print(f"\n[캘리브레이션 완료] 화구 {len(burners)}개 저장 → {config_path}")

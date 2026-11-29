@@ -151,6 +151,19 @@ class BurnerStateMachine:
 
         return self.state
 
+    def prepare_second(self) -> bool:
+        if self.state != BurnerState.POT_IDLE:
+            return False
+        self._reset_timer()
+        self.state = BurnerState.WAIT_SECOND
+        return True
+
+    def configure(self, first, second, cooling, absent_threshold):
+        self._cd_first = first
+        self._cd_second = second
+        self._done_first_timeout = cooling
+        self._pot_absent_threshold = absent_threshold
+
     def manual_reset(self) -> None:
         """수동 초기화 → EMPTY"""
         self._reset_timer()
@@ -283,6 +296,20 @@ class BurnerRegistry:
         sm = BurnerStateMachine(burner_id, countdown_first, countdown_second, done_first_timeout, pot_absent_threshold)
         self._burners[burner_id] = sm
         return sm
+
+    def reconcile(self, burners, new_ids=()) -> None:
+        updated = {}
+        for cfg in burners:
+            bid = cfg["id"]
+            settings = (cfg.get("countdown_first", 720), cfg.get("countdown_second", 270),
+                        cfg.get("done_first_timeout", 150), cfg.get("pot_absent_threshold", 30))
+            sm = self._burners.get(bid)
+            if sm is None or bid in new_ids:
+                sm = BurnerStateMachine(bid, *settings)
+            else:
+                sm.configure(*settings)
+            updated[bid] = sm
+        self._burners = updated
 
     def get(self, burner_id: int) -> BurnerStateMachine:
         return self._burners[burner_id]
